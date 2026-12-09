@@ -1,0 +1,251 @@
+// OpenAPI 3 description of the API, served at /docs (Swagger UI) and /docs.json.
+const SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'XXXL'];
+
+const p = (name, where = 'query', schema = { type: 'string' }, description, required = false) => ({ name, in: where, schema, description, required: where === 'path' || required });
+const idPath = p('id', 'path', { type: 'string', format: 'uuid' });
+const page = [p('page', 'query', { type: 'integer', default: 1 }), p('limit', 'query', { type: 'integer', default: 20, maximum: 100 })];
+const range = [p('from', 'query', { type: 'string', format: 'date' }, 'YYYY-MM-DD'), p('to', 'query', { type: 'string', format: 'date' }, 'YYYY-MM-DD')];
+const lang = p('lang', 'query', { type: 'string', enum: ['ar', 'en'] }, 'لغة الأسماء والوصف (الافتراضي عربي، أو حسب Accept-Language)');
+const cartToken = p('X-Cart-Token', 'header', { type: 'string' }, 'للزائر فقط: الرمز اللي رجع من أول استدعاء للسلة. خزّنه بالجهاز وابعته بكل طلبات السلة.');
+const json = (schema) => ({ required: true, content: { 'application/json': { schema } } });
+const multipart = { required: true, content: { 'multipart/form-data': { schema: { type: 'object', required: ['image'], properties: { image: { type: 'string', format: 'binary' } } } } } };
+const ok = (description = 'OK') => ({ 200: { description } });
+const created = (description = 'Created') => ({ 201: { description } });
+const admin = [{ bearer: [] }];
+const user = [{ bearer: [] }];
+const optionalUser = [{}, { bearer: [] }];
+
+const op = (tag, summary, extra = {}) => ({ tags: [tag], summary, responses: ok(), ...extra });
+
+const ProductInput = {
+  type: 'object',
+  required: ['category_id', 'name_ar', 'cost_price', 'price'],
+  properties: {
+    category_id: { type: 'string', format: 'uuid', description: 'الفئة' },
+    name_ar: { type: 'string', example: 'هودي سادة بيج' },
+    name_en: { type: 'string', nullable: true, example: 'Plain Hoodie Beige' },
+    description_ar: { type: 'string', nullable: true },
+    description_en: { type: 'string', nullable: true },
+    cost_price: { type: 'number', description: 'سعر التكلفة (ل.س) — لا يظهر للزبون أبداً', example: 150000 },
+    price: { type: 'number', description: 'سعر المبيع الحالي (السعر الجديد)', example: 220000 },
+    old_price: { type: 'number', nullable: true, description: 'السعر القديم قبل الخصم (اختياري، لازم يكون أكبر من price). نسبة الخصم بتنحسب تلقائياً لأقرب رقم صحيح', example: 275000 },
+    sizes: {
+      type: 'array',
+      description: 'المقاسات المتوفرة مع العدد. إرسالها بالتعديل بيستبدل كل القائمة',
+      items: { type: 'object', required: ['size', 'stock'], properties: { size: { type: 'string', enum: SIZES }, stock: { type: 'integer', minimum: 0 } } },
+      example: [{ size: 'M', stock: 5 }, { size: 'L', stock: 8 }, { size: 'XL', stock: 3 }],
+    },
+    status: { type: 'string', enum: ['active', 'draft'], default: 'active' },
+    is_featured: { type: 'boolean', default: false },
+  },
+};
+
+const SaleItem = {
+  type: 'object',
+  required: ['product_id', 'size', 'quantity'],
+  properties: {
+    product_id: { type: 'string', format: 'uuid' },
+    size: { type: 'string', enum: SIZES },
+    quantity: { type: 'integer', minimum: 1 },
+    unit_price: { type: 'number', description: 'سعر بيع القطعة الفعلي. فاضي = السعر الحالي للمنتج' },
+  },
+};
+
+export const openapi = {
+  openapi: '3.0.3',
+  info: {
+    title: 'SAAD (صاد) Store API',
+    version: '1.0.0',
+    description: [
+      'كل المبالغ بالليرة السورية (SYP). الحقول `*_usd` بتنحسب من سعر الصرف بالإعدادات.',
+      '',
+      '**الدخول:** `POST /auth/login` بيرجع `access_token` (ساعة) و `refresh_token` (30 يوم). ابعت `Authorization: Bearer <access_token>`، ولما يرجع `401 TOKEN_EXPIRED` استدعي `/auth/refresh`.',
+      '',
+      '**الأخطاء:** دائماً بالشكل `{ "error": { "code", "message", "details" } }` والرسالة بالعربي جاهزة للعرض.',
+      '',
+      '**سلة الزائر:** أول طلب للسلة بيرجع `cart_token` (وبالهيدر `X-Cart-Token`). خزّنه وابعته بالهيدر `X-Cart-Token`. إذا سجّل الزبون دخول وابعتت نفس الهيدر مع login/register، بتندمج السلة بحسابه.',
+    ].join('\n'),
+  },
+  servers: [{ url: '/api/v1' }],
+  components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
+  tags: [
+    { name: 'Auth', description: 'تسجيل ودخول (أدمن وزبائن)' },
+    { name: 'Catalog', description: 'تطبيق الزبون — عرض المنتجات (بدون سعر التكلفة)' },
+    { name: 'Cart', description: 'تطبيق الزبون — السلة وإرسال الطلب' },
+    { name: 'Me', description: 'حساب الزبون' },
+    { name: 'Admin · Dashboard', description: 'الملخصات والتقارير' },
+    { name: 'Admin · Users' },
+    { name: 'Admin · Categories' },
+    { name: 'Admin · Products' },
+    { name: 'Admin · Order requests', description: 'الطلبات الواردة من التطبيق' },
+    { name: 'Admin · Sales', description: 'المبيعات (بتنسجل يدوياً)' },
+    { name: 'Admin · Purchases', description: 'شراء البضاعة (بيزيد المخزون)' },
+    { name: 'Admin · Settings' },
+  ],
+  paths: {
+    // ---------- Auth ----------
+    '/auth/register': { post: op('Auth', 'تسجيل زبون جديد', { parameters: [cartToken], requestBody: json({ type: 'object', required: ['name', 'email', 'password'], properties: { name: { type: 'string' }, email: { type: 'string', format: 'email' }, password: { type: 'string', minLength: 8 }, phone: { type: 'string' } } }), responses: created() }) },
+    '/auth/login': { post: op('Auth', 'تسجيل الدخول', { parameters: [cartToken], requestBody: json({ type: 'object', required: ['email', 'password'], properties: { email: { type: 'string', example: 'admin@saad.com' }, password: { type: 'string' } } }) }) },
+    '/auth/refresh': { post: op('Auth', 'تجديد الجلسة', { requestBody: json({ type: 'object', required: ['refresh_token'], properties: { refresh_token: { type: 'string' } } }) }) },
+    '/auth/logout': { post: op('Auth', 'تسجيل الخروج', { requestBody: json({ type: 'object', properties: { refresh_token: { type: 'string' } } }) }) },
+    '/auth/logout-all': { post: op('Auth', 'تسجيل الخروج من كل الأجهزة', { security: user }) },
+
+    // ---------- Catalog ----------
+    '/settings': { get: op('Catalog', 'معلومات المتجر، سعر الصرف، قائمة المقاسات') },
+    '/categories': { get: op('Catalog', 'الفئات الظاهرة مع عدد المنتجات', { parameters: [lang] }) },
+    '/products': {
+      get: op('Catalog', 'المنتجات مع فلترة وبحث وترتيب وصفحات', {
+        description: 'المنتجات اللي خلصت كميتها بتضل ظاهرة مع `in_stock: false` (نفدت الكمية) وبتجي بآخر القائمة.',
+        parameters: [
+          ...page.map((x) => (x.name === 'limit' ? { ...x, schema: { type: 'integer', default: 12, maximum: 60 } } : x)),
+          p('search', 'query', { type: 'string' }, 'بحث بالاسم والوصف والفئة'),
+          p('category', 'query', { type: 'string' }, 'slug أو id الفئة'),
+          p('sizes', 'query', { type: 'string' }, 'مقاسات مفصولة بفاصلة، مثلاً M,L (المتوفر منها فقط)'),
+          p('min_price', 'query', { type: 'number' }),
+          p('max_price', 'query', { type: 'number' }),
+          p('in_stock', 'query', { type: 'boolean' }, 'true = المتوفر فقط'),
+          p('on_sale', 'query', { type: 'boolean' }, 'true = اللي عليها خصم فقط'),
+          p('featured', 'query', { type: 'boolean' }),
+          p('sort', 'query', { type: 'string', enum: ['newest', 'oldest', 'price_asc', 'price_desc', 'discount', 'best_selling', 'name'], default: 'newest' }),
+          lang,
+        ],
+      }),
+    },
+    '/products/filters': { get: op('Catalog', 'خيارات لوحة الفلترة (نطاق السعر، المقاسات المتوفرة)', { parameters: [p('category'), p('search')] }) },
+    '/products/{idOrSlug}': { get: op('Catalog', 'صفحة المنتج + منتجات مشابهة', { parameters: [p('idOrSlug', 'path'), lang] }) },
+
+    // ---------- Cart ----------
+    '/cart': {
+      get: op('Cart', 'عرض السلة', { security: optionalUser, parameters: [cartToken, lang] }),
+      delete: op('Cart', 'تفريغ السلة', { security: optionalUser, parameters: [cartToken] }),
+    },
+    '/cart/items': {
+      post: op('Cart', 'إضافة منتج للسلة', {
+        security: optionalUser,
+        parameters: [cartToken],
+        requestBody: json({ type: 'object', required: ['product_id', 'size'], properties: { product_id: { type: 'string', format: 'uuid' }, size: { type: 'string', enum: SIZES }, quantity: { type: 'integer', default: 1 } } }),
+        responses: { 201: { description: 'السلة كاملة بعد الإضافة' }, 409: { description: 'INSUFFICIENT_STOCK' } },
+      }),
+    },
+    '/cart/items/{itemId}': {
+      patch: op('Cart', 'تعديل الكمية أو المقاس', { security: optionalUser, parameters: [p('itemId', 'path'), cartToken], requestBody: json({ type: 'object', properties: { quantity: { type: 'integer' }, size: { type: 'string', enum: SIZES } } }) }),
+      delete: op('Cart', 'حذف منتج من السلة', { security: optionalUser, parameters: [p('itemId', 'path'), cartToken] }),
+    },
+    '/cart/checkout': {
+      post: op('Cart', 'إرسال الطلب للمتجر (الدفع عند الاستلام)', {
+        description: 'بيحوّل السلة لطلب بحالة "جديد" ويفرّغ السلة. الزائر لازم يبعت الاسم والموبايل؛ الزبون المسجّل بتنأخذ بياناته تلقائياً إذا ما بعتها.',
+        security: optionalUser,
+        parameters: [cartToken],
+        requestBody: json({ type: 'object', properties: { customer_name: { type: 'string' }, phone: { type: 'string', example: '0944123456' }, governorate: { type: 'string', example: 'حمص' }, address: { type: 'string' }, notes: { type: 'string' } } }),
+        responses: created('الطلب'),
+      }),
+    },
+
+    // ---------- Me ----------
+    '/me': {
+      get: op('Me', 'بيانات حسابي', { security: user }),
+      patch: op('Me', 'تعديل الاسم والموبايل', { security: user, requestBody: json({ type: 'object', properties: { name: { type: 'string' }, phone: { type: 'string' } } }) }),
+    },
+    '/me/password': { post: op('Me', 'تغيير كلمة السر', { security: user, requestBody: json({ type: 'object', required: ['current_password', 'new_password'], properties: { current_password: { type: 'string' }, new_password: { type: 'string' } } }) }) },
+    '/me/orders': { get: op('Me', 'طلباتي', { security: user, parameters: page }) },
+
+    // ---------- Admin: dashboard & reports ----------
+    '/admin/reports/dashboard': { get: op('Admin · Dashboard', 'أرقام الصفحة الرئيسية: مبيعات وربح اليوم والشهر، طلبات جديدة، نواقص', { security: admin }) },
+    '/admin/reports/summary': {
+      get: op('Admin · Dashboard', 'ملخص المبيعات والشراء والربح لفترة', {
+        description: 'الافتراضي: الشهر الحالي. بيرجع المجاميع، مقارنة بالفترة السابقة، سلسلة يومية/شهرية للرسوم البيانية، حسب القناة، أكثر المنتجات مبيعاً، وحسب الفئة.',
+        security: admin,
+        parameters: [...range, p('group_by', 'query', { type: 'string', enum: ['day', 'month'] })],
+      }),
+    },
+    '/admin/reports/inventory': { get: op('Admin · Dashboard', 'المخزون: عدد القطع، قيمته بالتكلفة وبسعر البيع، النواقص', { security: admin }) },
+    '/admin/activity': { get: op('Admin · Dashboard', 'سجل النشاطات', { security: admin, parameters: [...page, p('user_id'), p('action', 'query', { type: 'string' }, 'مثلاً product. أو sale.create'), p('entity_type'), p('entity_id'), ...range] }) },
+
+    // ---------- Admin: users ----------
+    '/admin/users': {
+      get: op('Admin · Users', 'المستخدمين', { security: admin, parameters: [...page, p('search'), p('role', 'query', { type: 'string', enum: ['admin', 'customer'] }), p('is_active', 'query', { type: 'boolean' }), p('sort', 'query', { type: 'string', enum: ['newest', 'oldest', 'name', 'last_login'] })] }),
+      post: op('Admin · Users', 'إضافة مستخدم', { security: admin, requestBody: json({ type: 'object', required: ['name', 'email', 'password'], properties: { name: { type: 'string' }, email: { type: 'string' }, password: { type: 'string' }, phone: { type: 'string' }, role: { type: 'string', enum: ['admin', 'customer'] }, is_active: { type: 'boolean' } } }), responses: created() }),
+    },
+    '/admin/users/{id}': {
+      get: op('Admin · Users', 'مستخدم مع آخر طلباته', { security: admin, parameters: [idPath] }),
+      patch: op('Admin · Users', 'تعديل / تعطيل / تغيير الدور / إعادة تعيين كلمة السر', { security: admin, parameters: [idPath], requestBody: json({ type: 'object', properties: { name: { type: 'string' }, email: { type: 'string' }, phone: { type: 'string' }, role: { type: 'string', enum: ['admin', 'customer'] }, is_active: { type: 'boolean' }, password: { type: 'string' } } }) }),
+      delete: op('Admin · Users', 'حذف مستخدم', { security: admin, parameters: [idPath] }),
+    },
+
+    // ---------- Admin: categories ----------
+    '/admin/categories': {
+      get: op('Admin · Categories', 'كل الفئات مع عدد المنتجات والقطع', { security: admin }),
+      post: op('Admin · Categories', 'إضافة فئة', { security: admin, requestBody: json({ type: 'object', required: ['name_ar'], properties: { name_ar: { type: 'string', example: 'هوديز' }, name_en: { type: 'string', example: 'Hoodies' }, sort_order: { type: 'integer' }, is_active: { type: 'boolean' } } }), responses: created() }),
+    },
+    '/admin/categories/reorder': { put: op('Admin · Categories', 'ترتيب الفئات', { security: admin, requestBody: json({ type: 'object', properties: { ids: { type: 'array', items: { type: 'string', format: 'uuid' } } } }) }) },
+    '/admin/categories/{id}': {
+      get: op('Admin · Categories', 'فئة', { security: admin, parameters: [idPath] }),
+      patch: op('Admin · Categories', 'تعديل فئة', { security: admin, parameters: [idPath], requestBody: json({ type: 'object', properties: { name_ar: { type: 'string' }, name_en: { type: 'string' }, sort_order: { type: 'integer' }, is_active: { type: 'boolean' } } }) }),
+      delete: op('Admin · Categories', 'حذف فئة (فقط إذا فاضية)', { security: admin, parameters: [idPath] }),
+    },
+    '/admin/categories/{id}/image': {
+      put: op('Admin · Categories', 'رفع صورة الفئة', { security: admin, parameters: [idPath], requestBody: multipart }),
+      delete: op('Admin · Categories', 'حذف صورة الفئة', { security: admin, parameters: [idPath] }),
+    },
+
+    // ---------- Admin: products ----------
+    '/admin/products': {
+      get: op('Admin · Products', 'المنتجات مع التكلفة والمخزون والربح', { security: admin, parameters: [...page, p('search'), p('category', 'query', { type: 'string', format: 'uuid' }), p('status', 'query', { type: 'string', enum: ['active', 'draft'] }), p('stock', 'query', { type: 'string', enum: ['in_stock', 'out_of_stock', 'low_stock'] }), p('featured', 'query', { type: 'boolean' }), p('on_sale', 'query', { type: 'boolean' }), p('sort', 'query', { type: 'string', enum: ['newest', 'oldest', 'name', 'price_asc', 'price_desc', 'stock_asc', 'stock_desc', 'margin_desc'] })] }),
+      post: op('Admin · Products', 'إضافة منتج', { description: 'بعد الإضافة ارفع الصورتين بـ PUT /admin/products/{id}/images/real و /images/ai', security: admin, requestBody: json(ProductInput), responses: created() }),
+    },
+    '/admin/products/{id}': {
+      get: op('Admin · Products', 'منتج', { security: admin, parameters: [idPath] }),
+      patch: op('Admin · Products', 'تعديل منتج (أي حقل)', { security: admin, parameters: [idPath], requestBody: json({ ...ProductInput, required: [] }) }),
+      delete: op('Admin · Products', 'حذف منتج (المبيعات القديمة بتضل محفوظة)', { security: admin, parameters: [idPath] }),
+    },
+    '/admin/products/{id}/images/{kind}': {
+      put: op('Admin · Products', 'رفع صورة: real = الحقيقية، ai = صورة الـ AI', { security: admin, parameters: [idPath, p('kind', 'path', { type: 'string', enum: ['real', 'ai'] })], requestBody: multipart }),
+      delete: op('Admin · Products', 'حذف صورة', { security: admin, parameters: [idPath, p('kind', 'path', { type: 'string', enum: ['real', 'ai'] })] }),
+    },
+    '/admin/products/{id}/sizes/{size}': {
+      patch: op('Admin · Products', 'تعديل سريع لعدد مقاس', { description: '`{ "stock": 10 }` لتحديد العدد، أو `{ "adjust": -2 }` للزيادة/النقص', security: admin, parameters: [idPath, p('size', 'path', { type: 'string', enum: SIZES })], requestBody: json({ type: 'object', properties: { stock: { type: 'integer' }, adjust: { type: 'integer' } } }) }),
+      delete: op('Admin · Products', 'إزالة مقاس من المنتج', { security: admin, parameters: [idPath, p('size', 'path', { type: 'string', enum: SIZES })] }),
+    },
+    '/admin/products/{id}/duplicate': { post: op('Admin · Products', 'نسخ منتج (لإضافة نفس الموديل بلون تاني)', { description: 'بينسخ النصوص والأسعار والفئة والمقاسات (العدد = 0) كمسودة، بدون الصور.', security: admin, parameters: [idPath], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { name_ar: { type: 'string', example: 'هودي سادة أسود' }, name_en: { type: 'string' } } } } } }, responses: created() }) },
+
+    // ---------- Admin: order requests ----------
+    '/admin/order-requests': { get: op('Admin · Order requests', 'الطلبات الواردة من التطبيق', { security: admin, parameters: [...page, p('status', 'query', { type: 'string', enum: ['new', 'contacted', 'converted', 'cancelled'] }), p('search'), ...range] }) },
+    '/admin/order-requests/{id}': {
+      get: op('Admin · Order requests', 'تفاصيل طلب مع المخزون الحالي لكل قطعة', { security: admin, parameters: [idPath] }),
+      patch: op('Admin · Order requests', 'تغيير الحالة / ملاحظات', { security: admin, parameters: [idPath], requestBody: json({ type: 'object', properties: { status: { type: 'string', enum: ['new', 'contacted', 'cancelled'] }, admin_notes: { type: 'string' } } }) }),
+      delete: op('Admin · Order requests', 'حذف طلب', { security: admin, parameters: [idPath] }),
+    },
+    '/admin/order-requests/{id}/convert': { post: op('Admin · Order requests', 'تسجيل الطلب كبيعة (بينقص المخزون)', { description: 'بدون body بياخد منتجات الطلب وأسعاره كما هي. فيك تبعت items لتعديل اللي انباع فعلياً.', security: admin, parameters: [idPath], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { channel: { type: 'string', default: 'app' }, discount_amount: { type: 'number' }, notes: { type: 'string' }, items: { type: 'array', items: SaleItem } } } } } }, responses: created() }) },
+
+    // ---------- Admin: sales ----------
+    '/admin/sales': {
+      get: op('Admin · Sales', 'المبيعات مع مجاميع الفترة', { security: admin, parameters: [...page, ...range, p('channel', 'query', { type: 'string', enum: ['app', 'instagram', 'tiktok', 'whatsapp', 'store', 'other'] }), p('status', 'query', { type: 'string', enum: ['completed', 'void'] }), p('search'), p('product_id')] }),
+      post: op('Admin · Sales', 'تسجيل بيعة يدوياً', {
+        description: 'بتنقص الكميات من المخزون، وبينحفظ سعر التكلفة الحالي مع كل قطعة لحساب الربح.',
+        security: admin,
+        requestBody: json({ type: 'object', required: ['items'], properties: { customer_name: { type: 'string' }, phone: { type: 'string' }, channel: { type: 'string', enum: ['app', 'instagram', 'tiktok', 'whatsapp', 'store', 'other'] }, notes: { type: 'string' }, sold_at: { type: 'string', format: 'date-time' }, discount_amount: { type: 'number', description: 'خصم على كامل البيعة' }, items: { type: 'array', items: SaleItem } } }),
+        responses: { 201: { description: 'Created' }, 409: { description: 'INSUFFICIENT_STOCK' } },
+      }),
+    },
+    '/admin/sales/{id}': { get: op('Admin · Sales', 'تفاصيل بيعة', { security: admin, parameters: [idPath] }) },
+    '/admin/sales/{id}/void': { post: op('Admin · Sales', 'إلغاء بيعة (بترجع القطع للمخزون)', { security: admin, parameters: [idPath] }) },
+
+    // ---------- Admin: purchases ----------
+    '/admin/purchases': {
+      get: op('Admin · Purchases', 'عمليات الشراء', { security: admin, parameters: [...page, ...range, p('status', 'query', { type: 'string', enum: ['completed', 'void'] }), p('search')] }),
+      post: op('Admin · Purchases', 'تسجيل شراء بضاعة (بيزيد المخزون)', {
+        security: admin,
+        requestBody: json({ type: 'object', required: ['items'], properties: { supplier: { type: 'string' }, notes: { type: 'string' }, purchased_at: { type: 'string', format: 'date-time' }, update_cost_price: { type: 'boolean', description: 'تحديث سعر تكلفة المنتج بسعر هالشراء' }, items: { type: 'array', items: { type: 'object', required: ['product_id', 'size', 'quantity'], properties: { product_id: { type: 'string', format: 'uuid' }, size: { type: 'string', enum: SIZES }, quantity: { type: 'integer' }, unit_cost: { type: 'number' } } } } } }),
+        responses: created(),
+      }),
+    },
+    '/admin/purchases/{id}': { get: op('Admin · Purchases', 'تفاصيل شراء', { security: admin, parameters: [idPath] }) },
+    '/admin/purchases/{id}/void': { post: op('Admin · Purchases', 'إلغاء شراء', { security: admin, parameters: [idPath] }) },
+
+    // ---------- Admin: settings ----------
+    '/admin/settings': {
+      get: op('Admin · Settings', 'الإعدادات', { security: admin }),
+      patch: op('Admin · Settings', 'سعر الصرف ومعلومات التواصل', { security: admin, requestBody: json({ type: 'object', properties: { usd_rate: { type: 'number', description: 'كم ليرة بالدولار', nullable: true }, store_name: { type: 'string' }, store_phone: { type: 'string' }, whatsapp: { type: 'string' }, instagram: { type: 'string' }, tiktok: { type: 'string' }, delivery_note: { type: 'string' } } }) }),
+    },
+  },
+};

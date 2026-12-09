@@ -1,0 +1,380 @@
+// End-to-end tests against an in-memory embedded Postgres (PGlite). Run: npm test
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+
+process.env.NODE_ENV = 'test';
+process.env.PGLITE_DIR = '';
+process.env.DATABASE_URL = '';
+process.env.CLOUDINARY_URL = '';
+process.env.ADMIN_EMAIL = 'admin@saad.test';
+process.env.ADMIN_PASSWORD = 'admin-pass-123';
+
+const { initDb, closeDb } = await import('../src/db/index.js');
+const { migrate } = await import('../src/db/migrate.js');
+const { ensureAdmin } = await import('../src/db/seed.js');
+const { createApp } = await import('../src/app.js');
+
+let server;
+let base;
+let adminToken;
+const ctx = {};
+
+async function call(method, path, { body, token, headers = {}, form } = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+    body: form ?? (body ? JSON.stringify(body) : undefined),
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  return { status: res.status, data, headers: res.headers };
+}
+
+before(async () => {
+  await initDb();
+  await migrate({ log: false });
+  await ensureAdmin();
+  server = createApp().listen(0);
+  await new Promise((r) => server.once('listening', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  server?.close();
+  await closeDb();
+});
+
+test('health and docs', async () => {
+  assert.equal((await call('GET', '/health')).status, 200);
+  const docs = await call('GET', '/docs.json');
+  assert.equal(docs.status, 200);
+  assert.ok(docs.data.paths['/admin/products']);
+});
+
+test('admin login', async () => {
+  const bad = await call('POST', '/api/v1/auth/login', { body: { email: 'admin@saad.test', password: 'wrong-pass' } });
+  assert.equal(bad.status, 401);
+  assert.equal(bad.data.error.code, 'INVALID_CREDENTIALS');
+
+  const res = await call('POST', '/api/v1/auth/login', { body: { email: 'ADMIN@saad.test', password: 'admin-pass-123' } });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.user.role, 'admin');
+  adminToken = res.data.access_token;
+  ctx.adminRefresh = res.data.refresh_token;
+});
+
+test('refresh token rotation', async () => {
+  const r1 = await call('POST', '/api/v1/auth/refresh', { body: { refresh_token: ctx.adminRefresh } });
+  assert.equal(r1.status, 200);
+  const reuse = await call('POST', '/api/v1/auth/refresh', { body: { refresh_token: ctx.adminRefresh } });
+  assert.equal(reuse.status, 401, 'old refresh token must stop working');
+});
+
+test('visitors and customers cannot use admin routes', async () => {
+  assert.equal((await call('GET', '/api/v1/admin/products')).status, 401);
+  const reg = await call('POST', '/api/v1/auth/register', { body: { name: 'زبون', email: 'c1@saad.test', password: 'customer-123', phone: '0944000001' } });
+  assert.equal(reg.status, 201);
+  ctx.customerToken = reg.data.access_token;
+  assert.equal((await call('GET', '/api/v1/admin/products', { token: ctx.customerToken })).status, 403);
+  const dup = await call('POST', '/api/v1/auth/register', { body: { name: 'x', email: 'c1@saad.test', password: 'customer-123' } });
+  assert.equal(dup.status, 409);
+});
+
+test('categories', async () => {
+  const c = await call('POST', '/api/v1/admin/categories', { token: adminToken, body: { name_ar: 'هوديز', name_en: 'Hoodies' } });
+  assert.equal(c.status, 201);
+  assert.equal(c.data.category.slug, 'hoodies');
+  ctx.catId = c.data.category.id;
+  const c2 = await call('POST', '/api/v1/admin/categories', { token: adminToken, body: { name_ar: 'بناطلين' } });
+  assert.equal(c2.status, 201);
+  ctx.cat2Id = c2.data.category.id;
+  const bad = await call('POST', '/api/v1/admin/categories', { token: adminToken, body: { name_en: 'x' } });
+  assert.equal(bad.status, 400);
+  assert.ok(bad.data.error.details.name_ar);
+});
+
+test('products: create, discount rounding, validation', async () => {
+  const res = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: {
+      category_id: ctx.catId,
+      name_ar: 'هودي سادة بيج',
+      name_en: 'Plain Hoodie Beige',
+      description_ar: 'قطن ثقيل',
+      cost_price: 150000,
+      price: 220000,
+      old_price: 275000,
+      sizes: [{ size: 'l', stock: 2 }, { size: 'M', stock: 5 }],
+    },
+  });
+  assert.equal(res.status, 201, JSON.stringify(res.data));
+  const p = res.data.product;
+  ctx.productId = p.id;
+  assert.equal(p.discount_percent, 20);
+  assert.equal(p.cost_price, 150000);
+  assert.equal(p.profit_per_unit, 70000);
+  assert.deepEqual(p.sizes.map((s) => s.size), ['M', 'L'], 'sizes sorted S→XXXL');
+  assert.equal(p.total_stock, 7);
+
+  // 100 → 130 = 23.08% → 23
+  const p2 = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: { category_id: ctx.cat2Id, name_ar: 'بنطلون', cost_price: 50, price: 100, old_price: 130, sizes: [{ size: 'XXXL', stock: 1 }] },
+  });
+  assert.equal(p2.status, 201);
+  assert.equal(p2.data.product.discount_percent, 23);
+  ctx.product2Id = p2.data.product.id;
+
+  const badOld = await call('POST', '/api/v1/admin/products', { token: adminToken, body: { category_id: ctx.catId, name_ar: 'x', cost_price: 1, price: 100, old_price: 90 } });
+  assert.equal(badOld.status, 400);
+  const badSize = await call('POST', '/api/v1/admin/products', { token: adminToken, body: { category_id: ctx.catId, name_ar: 'x', cost_price: 1, price: 1, sizes: [{ size: 'XS', stock: 1 }] } });
+  assert.equal(badSize.status, 400);
+
+  // remove discount
+  const upd = await call('PATCH', `/api/v1/admin/products/${ctx.product2Id}`, { token: adminToken, body: { old_price: null } });
+  assert.equal(upd.status, 200);
+  assert.equal(upd.data.product.discount_percent, 0);
+});
+
+test('product image upload (local storage in tests)', async () => {
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
+  const form = new FormData();
+  form.append('image', new Blob([png], { type: 'image/png' }), 'x.png');
+  const res = await call('PUT', `/api/v1/admin/products/${ctx.productId}/images/real`, { token: adminToken, form });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.ok(res.data.product.images.real.original.includes('/uploads/products/'));
+  assert.equal(res.data.product.images.ai, null);
+
+  const txt = new FormData();
+  txt.append('image', new Blob(['hello'], { type: 'text/plain' }), 'x.txt');
+  assert.equal((await call('PUT', `/api/v1/admin/products/${ctx.productId}/images/ai`, { token: adminToken, form: txt })).status, 400);
+});
+
+test('public catalog never exposes cost price', async () => {
+  const list = await call('GET', '/api/v1/products?sort=price_desc');
+  assert.equal(list.status, 200);
+  assert.equal(list.data.meta.total, 2);
+  const raw = JSON.stringify(list.data);
+  assert.ok(!raw.includes('cost'), 'no cost fields in public payload');
+  assert.ok(!raw.includes('"stock"'), 'no exact stock in public payload');
+  assert.equal(list.data.data[0].name, 'هودي سادة بيج');
+
+  const en = await call('GET', `/api/v1/products/plain-hoodie-beige?lang=en`);
+  assert.equal(en.status, 200);
+  assert.equal(en.data.data.name, 'Plain Hoodie Beige');
+  assert.ok(!JSON.stringify(en.data).includes('cost'));
+
+  const bySize = await call('GET', '/api/v1/products?sizes=XXXL');
+  assert.equal(bySize.data.meta.total, 1);
+  const byCat = await call('GET', '/api/v1/products?category=hoodies');
+  assert.equal(byCat.data.meta.total, 1);
+  const search = await call('GET', '/api/v1/products?search=بيج');
+  assert.equal(search.data.meta.total, 1);
+  const onSale = await call('GET', '/api/v1/products?on_sale=true');
+  assert.equal(onSale.data.meta.total, 1);
+  const filters = await call('GET', '/api/v1/products/filters');
+  assert.equal(filters.status, 200);
+  assert.equal(filters.data.sizes.find((s) => s.size === 'M').products, 1);
+  const cats = await call('GET', '/api/v1/categories');
+  assert.equal(cats.data.data.length, 2);
+});
+
+test('draft products are hidden from customers', async () => {
+  await call('PATCH', `/api/v1/admin/products/${ctx.product2Id}`, { token: adminToken, body: { status: 'draft' } });
+  const list = await call('GET', '/api/v1/products');
+  assert.equal(list.data.meta.total, 1);
+  assert.equal((await call('GET', `/api/v1/products/${ctx.product2Id}`)).status, 404);
+  await call('PATCH', `/api/v1/admin/products/${ctx.product2Id}`, { token: adminToken, body: { status: 'active' } });
+});
+
+test('guest cart → checkout → order request', async () => {
+  const add = await call('POST', '/api/v1/cart/items', { body: { product_id: ctx.productId, size: 'M', quantity: 2 } });
+  assert.equal(add.status, 201, JSON.stringify(add.data));
+  const token = add.data.cart_token;
+  assert.ok(token);
+  assert.equal(add.headers.get('x-cart-token'), token);
+  assert.equal(add.data.subtotal, 440000);
+  assert.equal(add.data.savings, 110000);
+  assert.ok(!JSON.stringify(add.data).includes('cost'));
+
+  const h = { 'x-cart-token': token };
+  const tooMany = await call('POST', '/api/v1/cart/items', { headers: h, body: { product_id: ctx.productId, size: 'L', quantity: 3 } });
+  assert.equal(tooMany.status, 409);
+  assert.equal(tooMany.data.error.code, 'INSUFFICIENT_STOCK');
+  const noSize = await call('POST', '/api/v1/cart/items', { headers: h, body: { product_id: ctx.productId, size: 'XL' } });
+  assert.equal(noSize.status, 400);
+
+  const again = await call('POST', '/api/v1/cart/items', { headers: h, body: { product_id: ctx.productId, size: 'L', quantity: 1 } });
+  assert.equal(again.data.items.length, 2);
+  const lItem = again.data.items.find((i) => i.size === 'L');
+  const changed = await call('PATCH', `/api/v1/cart/items/${lItem.id}`, { headers: h, body: { size: 'M' } });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.data.items.length, 1, 'same product+size lines merge');
+  assert.equal(changed.data.items[0].quantity, 3);
+
+  const otherGuest = await call('GET', '/api/v1/cart');
+  assert.equal(otherGuest.data.items.length, 0, 'no token = empty cart');
+
+  const noName = await call('POST', '/api/v1/cart/checkout', { headers: h, body: {} });
+  assert.equal(noName.status, 400);
+  const out = await call('POST', '/api/v1/cart/checkout', { headers: h, body: { customer_name: 'أحمد', phone: '0944123456', governorate: 'حمص', address: 'الحمرا' } });
+  assert.equal(out.status, 201, JSON.stringify(out.data));
+  assert.equal(out.data.order.number, 1001);
+  assert.equal(out.data.order.subtotal, 660000);
+  ctx.orderId = out.data.order.id;
+  assert.equal((await call('GET', '/api/v1/cart', { headers: h })).data.items.length, 0);
+  assert.equal((await call('POST', '/api/v1/cart/checkout', { headers: h, body: { customer_name: 'a', phone: '0944123456' } })).data.error.code, 'CART_EMPTY');
+});
+
+test('guest cart merges into account on login', async () => {
+  const add = await call('POST', '/api/v1/cart/items', { body: { product_id: ctx.productId, size: 'L', quantity: 1 } });
+  const login = await call('POST', '/api/v1/auth/login', { headers: { 'x-cart-token': add.data.cart_token }, body: { email: 'c1@saad.test', password: 'customer-123' } });
+  assert.equal(login.status, 200);
+  const cart = await call('GET', '/api/v1/cart', { token: login.data.access_token });
+  assert.equal(cart.data.items.length, 1);
+  const out = await call('POST', '/api/v1/cart/checkout', { token: login.data.access_token, body: {} });
+  assert.equal(out.status, 201, 'uses account name and phone');
+  const mine = await call('GET', '/api/v1/me/orders', { token: login.data.access_token });
+  assert.equal(mine.data.data.length, 1);
+  assert.equal(mine.data.data[0].items[0].size, 'L');
+  ctx.order2Id = out.data.order.id;
+});
+
+test('admin converts an order request into a sale (stock goes down)', async () => {
+  const list = await call('GET', '/api/v1/admin/order-requests?status=new', { token: adminToken });
+  assert.equal(list.data.counts.new, 2);
+  const conv = await call('POST', `/api/v1/admin/order-requests/${ctx.orderId}/convert`, { token: adminToken, body: {} });
+  assert.equal(conv.status, 201, JSON.stringify(conv.data));
+  assert.equal(conv.data.order.status, 'converted');
+  assert.equal(conv.data.sale.total_revenue, 660000);
+  assert.equal(conv.data.sale.total_cost, 450000);
+  assert.equal(conv.data.sale.profit, 210000);
+  ctx.saleId = conv.data.sale.id;
+  const p = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
+  assert.equal(p.data.product.sizes.find((s) => s.size === 'M').stock, 2);
+  assert.equal((await call('POST', `/api/v1/admin/order-requests/${ctx.orderId}/convert`, { token: adminToken, body: {} })).status, 409);
+});
+
+test('manual sale: insufficient stock rolls back everything', async () => {
+  const res = await call('POST', '/api/v1/admin/sales', {
+    token: adminToken,
+    body: { channel: 'instagram', items: [{ product_id: ctx.productId, size: 'M', quantity: 1 }, { product_id: ctx.productId, size: 'L', quantity: 99 }] },
+  });
+  assert.equal(res.status, 409);
+  assert.equal(res.data.error.details.items[0].available, 2);
+  const p = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
+  assert.equal(p.data.product.sizes.find((s) => s.size === 'M').stock, 2, 'first line was rolled back');
+});
+
+test('manual sale with custom price and discount', async () => {
+  const res = await call('POST', '/api/v1/admin/sales', {
+    token: adminToken,
+    body: { channel: 'whatsapp', customer_name: 'سامر', discount_amount: 10000, items: [{ product_id: ctx.productId, size: 'L', quantity: 1, unit_price: 200000 }] },
+  });
+  assert.equal(res.status, 201, JSON.stringify(res.data));
+  assert.equal(res.data.sale.subtotal, 200000);
+  assert.equal(res.data.sale.total_revenue, 190000);
+  assert.equal(res.data.sale.profit, 40000);
+  ctx.sale2Id = res.data.sale.id;
+});
+
+test('purchases add stock and count as spending', async () => {
+  const res = await call('POST', '/api/v1/admin/purchases', {
+    token: adminToken,
+    body: { supplier: 'ورشة حلب', update_cost_price: true, items: [{ product_id: ctx.productId, size: 'XL', quantity: 10, unit_cost: 140000 }] },
+  });
+  assert.equal(res.status, 201, JSON.stringify(res.data));
+  assert.equal(res.data.purchase.total_cost, 1400000);
+  const p = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
+  assert.equal(p.data.product.sizes.find((s) => s.size === 'XL').stock, 10);
+  assert.equal(p.data.product.cost_price, 140000);
+});
+
+test('reports: summary, inventory, dashboard', async () => {
+  const s = await call('GET', '/api/v1/admin/reports/summary', { token: adminToken });
+  assert.equal(s.status, 200, JSON.stringify(s.data));
+  assert.equal(s.data.sales.count, 2);
+  assert.equal(s.data.sales.revenue, 850000);
+  assert.equal(s.data.sales.cost_of_goods, 600000);
+  assert.equal(s.data.sales.profit, 250000);
+  assert.equal(s.data.purchases.total, 1400000);
+  assert.equal(s.data.net_cash, -550000);
+  assert.ok(s.data.series.length >= 1);
+  assert.equal(s.data.top_products[0].quantity, 4);
+  assert.equal(s.data.by_channel.length, 2);
+
+  const yearly = await call('GET', '/api/v1/admin/reports/summary?from=2026-01-01&to=2026-12-31', { token: adminToken });
+  assert.equal(yearly.data.period.group_by, 'month');
+  assert.equal(yearly.data.series.length, 12);
+
+  const inv = await call('GET', '/api/v1/admin/reports/inventory', { token: adminToken });
+  assert.equal(inv.status, 200);
+  assert.ok(inv.data.total_units > 0);
+  const dash = await call('GET', '/api/v1/admin/reports/dashboard', { token: adminToken });
+  assert.equal(dash.status, 200);
+  assert.equal(dash.data.today.sales.count, 2);
+  assert.equal(dash.data.counts.new_orders, 1);
+});
+
+test('void sale returns stock and reopens the order request', async () => {
+  const v = await call('POST', `/api/v1/admin/sales/${ctx.saleId}/void`, { token: adminToken });
+  assert.equal(v.status, 200);
+  assert.equal(v.data.sale.status, 'void');
+  const p = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
+  assert.equal(p.data.product.sizes.find((s) => s.size === 'M').stock, 5);
+  const o = await call('GET', `/api/v1/admin/order-requests/${ctx.orderId}`, { token: adminToken });
+  assert.equal(o.data.order.status, 'contacted');
+  const s = await call('GET', '/api/v1/admin/reports/summary', { token: adminToken });
+  assert.equal(s.data.sales.count, 1);
+  assert.equal((await call('POST', `/api/v1/admin/sales/${ctx.saleId}/void`, { token: adminToken })).status, 409);
+});
+
+test('stock quick edit and duplicate for another color', async () => {
+  const adj = await call('PATCH', `/api/v1/admin/products/${ctx.productId}/sizes/M`, { token: adminToken, body: { adjust: -1 } });
+  assert.equal(adj.data.product.sizes.find((s) => s.size === 'M').stock, 4);
+  const neg = await call('PATCH', `/api/v1/admin/products/${ctx.productId}/sizes/M`, { token: adminToken, body: { adjust: -100 } });
+  assert.equal(neg.status, 400);
+  const dup = await call('POST', `/api/v1/admin/products/${ctx.productId}/duplicate`, { token: adminToken, body: { name_ar: 'هودي سادة أسود', name_en: 'Plain Hoodie Black' } });
+  assert.equal(dup.status, 201);
+  assert.equal(dup.data.product.status, 'draft');
+  assert.equal(dup.data.product.total_stock, 0);
+  assert.equal(dup.data.product.sizes.length, 3);
+  assert.equal(dup.data.product.images.real, null);
+});
+
+test('category with products cannot be deleted', async () => {
+  const del = await call('DELETE', `/api/v1/admin/categories/${ctx.catId}`, { token: adminToken });
+  assert.equal(del.status, 409);
+  assert.equal(del.data.error.code, 'CATEGORY_NOT_EMPTY');
+});
+
+test('users: list, disable, last admin protection', async () => {
+  const list = await call('GET', '/api/v1/admin/users?role=customer', { token: adminToken });
+  assert.equal(list.data.meta.total, 1);
+  const customer = list.data.data[0];
+  const dis = await call('PATCH', `/api/v1/admin/users/${customer.id}`, { token: adminToken, body: { is_active: false } });
+  assert.equal(dis.data.user.is_active, false);
+  assert.equal((await call('GET', '/api/v1/me', { token: ctx.customerToken })).status, 401, 'disabled user is locked out immediately');
+
+  const admins = await call('GET', '/api/v1/admin/users?role=admin', { token: adminToken });
+  const demote = await call('PATCH', `/api/v1/admin/users/${admins.data.data[0].id}`, { token: adminToken, body: { role: 'customer' } });
+  assert.equal(demote.status, 400);
+  assert.equal(demote.data.error.code, 'LAST_ADMIN');
+});
+
+test('settings exchange rate shows USD prices', async () => {
+  await call('PATCH', '/api/v1/admin/settings', { token: adminToken, body: { usd_rate: 11000 } });
+  const p = await call('GET', `/api/v1/products/${ctx.productId}`);
+  assert.equal(p.data.data.price_usd, 20);
+  const act = await call('GET', '/api/v1/admin/activity?action=sale', { token: adminToken });
+  assert.ok(act.data.data.length >= 2);
+});
