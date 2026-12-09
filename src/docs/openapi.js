@@ -79,7 +79,7 @@ export const openapi = {
     { name: 'Admin · Products' },
     { name: 'Admin · Order requests', description: 'الطلبات الواردة من التطبيق' },
     { name: 'Admin · Sales', description: 'المبيعات (بتنسجل يدوياً)' },
-    { name: 'Admin · Purchases', description: 'شراء البضاعة (بيزيد المخزون)' },
+    { name: 'Admin · Purchases', description: 'شراء البضاعة حسب الفئة (مصاريف، ما بيغيّر مخزون المنتجات)' },
     { name: 'Admin · Settings' },
   ],
   paths: {
@@ -232,10 +232,23 @@ export const openapi = {
 
     // ---------- Admin: purchases ----------
     '/admin/purchases': {
-      get: op('Admin · Purchases', 'عمليات الشراء', { security: admin, parameters: [...page, ...range, p('status', 'query', { type: 'string', enum: ['completed', 'void'] }), p('search')] }),
-      post: op('Admin · Purchases', 'تسجيل شراء بضاعة (بيزيد المخزون)', {
+      get: op('Admin · Purchases', 'عمليات الشراء', { security: admin, parameters: [...page, ...range, p('status', 'query', { type: 'string', enum: ['completed', 'void'] }), p('category_id', 'query', { type: 'string', format: 'uuid' }), p('search')] }),
+      post: op('Admin · Purchases', 'تسجيل شراء بضاعة حسب الفئة', {
+        description: 'مثلاً: 50 هودي بـ 120,000 للقطعة. بينحسب بالمصاريف والتقارير، وما بيغيّر مخزون المنتجات (المخزون بيتعدّل من صفحة المنتج).',
         security: admin,
-        requestBody: json({ type: 'object', required: ['items'], properties: { supplier: { type: 'string' }, notes: { type: 'string' }, purchased_at: { type: 'string', format: 'date-time' }, update_cost_price: { type: 'boolean', description: 'تحديث سعر تكلفة المنتج بسعر هالشراء' }, items: { type: 'array', items: { type: 'object', required: ['product_id', 'size', 'quantity'], properties: { product_id: { type: 'string', format: 'uuid' }, size: { type: 'string', enum: SIZES }, quantity: { type: 'integer' }, unit_cost: { type: 'number' } } } } } }),
+        requestBody: json({
+          type: 'object',
+          required: ['items'],
+          properties: {
+            supplier: { type: 'string' },
+            notes: { type: 'string' },
+            purchased_at: { type: 'string', format: 'date-time' },
+            items: {
+              type: 'array',
+              items: { type: 'object', required: ['category_id', 'quantity', 'unit_cost'], properties: { category_id: { type: 'string', format: 'uuid' }, quantity: { type: 'integer', example: 50 }, unit_cost: { type: 'number', example: 120000 } } },
+            },
+          },
+        }),
         responses: created(),
       }),
     },

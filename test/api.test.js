@@ -303,16 +303,48 @@ test('manual sale with custom price and discount', async () => {
   ctx.sale2Id = res.data.sale.id;
 });
 
-test('purchases add stock and count as spending', async () => {
+test('purchases are recorded per category and count as spending', async () => {
+  const before = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
   const res = await call('POST', '/api/v1/admin/purchases', {
     token: adminToken,
-    body: { supplier: 'ورشة حلب', update_cost_price: true, items: [{ product_id: ctx.productId, size: 'XL', quantity: 10, unit_cost: 140000 }] },
+    body: {
+      supplier: 'ورشة حلب',
+      items: [
+        { category_id: ctx.catId, quantity: 8, unit_cost: 140000 },
+        { category_id: ctx.cat2Id, quantity: 2, unit_cost: 140000 },
+      ],
+    },
   });
   assert.equal(res.status, 201, JSON.stringify(res.data));
   assert.equal(res.data.purchase.total_cost, 1400000);
-  const p = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
-  assert.equal(p.data.product.sizes.find((s) => s.size === 'XL').stock, 10);
-  assert.equal(p.data.product.cost_price, 140000);
+  assert.equal(res.data.purchase.items_count, 10);
+  assert.deepEqual(res.data.purchase.categories.sort(), ['بناطلين', 'هوديز'].sort());
+  assert.equal(res.data.purchase.items[0].line_total + res.data.purchase.items[1].line_total, 1400000);
+
+  // Stock and cost price of products are not touched
+  const after = await call('GET', `/api/v1/admin/products/${ctx.productId}`, { token: adminToken });
+  assert.deepEqual(after.data.product.sizes, before.data.product.sizes);
+  assert.equal(after.data.product.cost_price, before.data.product.cost_price);
+
+  // Validation: category required, product-based lines rejected
+  const bad = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { items: [{ product_id: ctx.productId, size: 'M', quantity: 1, unit_cost: 1 }] } });
+  assert.equal(bad.status, 400);
+  const noCost = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { items: [{ category_id: ctx.catId, quantity: 3 }] } });
+  assert.equal(noCost.status, 400);
+  const unknown = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { items: [{ category_id: '00000000-0000-4000-8000-000000000000', quantity: 1, unit_cost: 1 }] } });
+  assert.equal(unknown.status, 400);
+
+  // List filtered by category
+  const list = await call('GET', `/api/v1/admin/purchases?category_id=${ctx.cat2Id}`, { token: adminToken });
+  assert.equal(list.data.meta.total, 1);
+  assert.equal(list.data.totals.units, 10);
+  assert.ok(list.data.data[0].categories.includes('بناطلين'));
+
+  // A voided purchase leaves the totals
+  const extra = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { items: [{ category_id: ctx.catId, quantity: 1, unit_cost: 5000 }] } });
+  const v = await call('POST', `/api/v1/admin/purchases/${extra.data.purchase.id}/void`, { token: adminToken });
+  assert.equal(v.status, 200);
+  assert.equal(v.data.purchase.status, 'void');
 });
 
 test('reports: summary, inventory, dashboard', async () => {
@@ -327,6 +359,10 @@ test('reports: summary, inventory, dashboard', async () => {
   assert.ok(s.data.series.length >= 1);
   assert.equal(s.data.top_products[0].quantity, 4);
   assert.equal(s.data.by_channel.length, 2);
+  const hoodies = s.data.purchases_by_category.find((c) => c.name === 'هوديز');
+  assert.equal(hoodies.units, 8);
+  assert.equal(hoodies.total, 1120000);
+  assert.equal(hoodies.average_unit_cost, 140000);
 
   const yearly = await call('GET', '/api/v1/admin/reports/summary?from=2026-01-01&to=2026-12-31', { token: adminToken });
   assert.equal(yearly.data.period.group_by, 'month');
@@ -363,7 +399,7 @@ test('stock quick edit and duplicate for another color', async () => {
   assert.equal(dup.status, 201);
   assert.equal(dup.data.product.status, 'draft');
   assert.equal(dup.data.product.total_stock, 0);
-  assert.equal(dup.data.product.sizes.length, 3);
+  assert.equal(dup.data.product.sizes.length, 2);
   assert.equal(dup.data.product.images.real, null);
 });
 

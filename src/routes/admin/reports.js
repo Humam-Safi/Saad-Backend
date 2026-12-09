@@ -63,7 +63,7 @@ router.get('/summary', async (req, res) => {
   const groupBy = q.group_by || (days > 62 ? 'month' : 'day');
   const bucket = (col) => (groupBy === 'month' ? `to_char(${localDateSql(col)}, 'YYYY-MM')` : `to_char(${localDateSql(col)}, 'YYYY-MM-DD')`);
 
-  const [current, previous, salesSeries, purchaseSeries, byChannel, topProducts, byCategory] = await Promise.all([
+  const [current, previous, salesSeries, purchaseSeries, byChannel, topProducts, byCategory, purchasesByCategory] = await Promise.all([
     totalsFor(range),
     totalsFor(prev),
     db.many(
@@ -97,6 +97,15 @@ router.get('/summary', async (req, res) => {
        JOIN products p ON p.id = si.product_id JOIN categories c ON c.id = p.category_id
        WHERE s.status = 'completed' AND s.sold_at >= $1 AND s.sold_at < $2
        GROUP BY c.id, c.name_ar ORDER BY revenue DESC`,
+      [start, end],
+    ),
+    db.many(
+      `SELECT pi.category_id, COALESCE(c.name_ar, pi.category_name, 'بدون فئة') AS name,
+              SUM(pi.quantity) AS units, SUM(pi.quantity * pi.unit_cost) AS total
+       FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id
+       LEFT JOIN categories c ON c.id = pi.category_id
+       WHERE pu.status = 'completed' AND pu.purchased_at >= $1 AND pu.purchased_at < $2
+       GROUP BY pi.category_id, 2 ORDER BY total DESC`,
       [start, end],
     ),
   ]);
@@ -149,6 +158,13 @@ router.get('/summary', async (req, res) => {
     by_channel: byChannel.map((c) => ({ channel: c.channel, sales: Number(c.sales), revenue: r2(c.revenue), profit: r2(c.profit) })),
     top_products: topProducts.map((t) => ({ product_id: t.product_id, name: t.name, image: t.image, quantity: Number(t.quantity), revenue: r2(t.revenue), profit: r2(t.profit) })),
     by_category: byCategory.map((c) => ({ category_id: c.id, name: c.name, quantity: Number(c.quantity), revenue: r2(c.revenue), profit: r2(c.profit) })),
+    purchases_by_category: purchasesByCategory.map((c) => ({
+      category_id: c.category_id,
+      name: c.name,
+      units: Number(c.units),
+      total: r2(c.total),
+      average_unit_cost: Number(c.units) ? r2(Number(c.total) / Number(c.units)) : 0,
+    })),
   });
 });
 
