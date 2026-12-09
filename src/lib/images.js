@@ -3,6 +3,7 @@ import path from 'node:path';
 import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import { v2 as cloudinary } from 'cloudinary';
 import { config } from '../config.js';
+import { HttpError } from './errors.js';
 
 export const LOCAL_UPLOAD_DIR = path.resolve('uploads');
 const useCloudinary = Boolean(config.cloudinaryUrl);
@@ -31,7 +32,10 @@ export async function saveImage(buffer, { folder = 'products', mimetype = 'image
     });
   }
 
-  // Local storage: development only (free hosting disks are wiped on restart).
+  // Local storage: development only (free hosting disks are wiped on restart, serverless disks are read-only).
+  if (config.isProd || config.isServerless) {
+    throw new HttpError(503, 'IMAGE_STORAGE_NOT_CONFIGURED', 'رفع الصور غير مفعّل: أضف CLOUDINARY_URL في إعدادات الاستضافة');
+  }
   const ext = { 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[mimetype] || '.jpg';
   const name = `${crypto.randomUUID()}${ext}`;
   const dir = path.join(LOCAL_UPLOAD_DIR, folder);

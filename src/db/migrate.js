@@ -16,11 +16,16 @@ export async function migrate({ log = true } = {}) {
   for (const file of files) {
     if (applied.has(file)) continue;
     const sql = await readFile(path.join(dir, file), 'utf8');
-    await db.tx(async (q) => {
+    const done = await db.tx(async (q) => {
+      // Several serverless instances may start at once: only one applies each migration.
+      await q('SELECT pg_advisory_xact_lock(727201)');
+      const { rows } = await q('SELECT 1 FROM schema_migrations WHERE name = $1', [file]);
+      if (rows.length) return false;
       await q.exec(sql);
       await q('INSERT INTO schema_migrations (name) VALUES ($1)', [file]);
+      return true;
     });
-    if (log) console.log(`[db] applied migration ${file}`);
+    if (done && log) console.log(`[db] applied migration ${file}`);
   }
 }
 

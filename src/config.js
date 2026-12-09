@@ -8,6 +8,8 @@ function required(name, devFallback) {
 
 const env = process.env.NODE_ENV || 'development';
 const isProd = env === 'production';
+// Vercel and similar hosts run the app as short-lived functions (several instances, read-only disk).
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
 export const SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'XXXL'];
 
@@ -15,6 +17,7 @@ export const config = {
   env,
   isProd,
   isTest: env === 'test',
+  isServerless,
   port: Number(process.env.PORT || 4000),
 
   // Postgres connection string. Empty outside production = embedded PGlite database (nothing to install).
@@ -42,8 +45,10 @@ export const config = {
   // Used to build absolute URLs for locally stored images (development only).
   publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, ''),
 
-  publicCacheTtlSec: Number(process.env.PUBLIC_CACHE_TTL || 21600),
-  maxUploadMb: Number(process.env.MAX_UPLOAD_MB || 8),
+  // In-memory cache is per instance; on serverless keep it short so every instance sees changes quickly.
+  publicCacheTtlSec: Number(process.env.PUBLIC_CACHE_TTL || (isServerless ? 30 : 21600)),
+  // Vercel functions accept request bodies up to 4.5 MB.
+  maxUploadMb: Number(process.env.MAX_UPLOAD_MB || (isServerless ? 4 : 8)),
   lowStockThreshold: Number(process.env.LOW_STOCK_THRESHOLD || 3),
   maxCartQuantity: Number(process.env.MAX_CART_QUANTITY || 20),
 };

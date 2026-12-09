@@ -12,7 +12,8 @@ process.env.ADMIN_PASSWORD = 'admin-pass-123';
 const { initDb, closeDb } = await import('../src/db/index.js');
 const { migrate } = await import('../src/db/migrate.js');
 const { ensureAdmin } = await import('../src/db/seed.js');
-const { createApp } = await import('../src/app.js');
+const { createApp } = await import('../src/http.js');
+const { default: serverlessApp } = await import('../src/app.js');
 
 let server;
 let base;
@@ -51,6 +52,21 @@ before(async () => {
 after(async () => {
   server?.close();
   await closeDb();
+});
+
+test('serverless entry (Vercel) works with lazy database init', async () => {
+  const s = serverlessApp.listen(0);
+  await new Promise((r) => s.once('listening', r));
+  try {
+    const url = `http://127.0.0.1:${s.address().port}`;
+    const res = await fetch(`${url}/api/v1/settings`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).store_name, 'صاد');
+    const docs = await fetch(`${url}/docs`);
+    assert.ok((await docs.text()).includes('swagger-ui'));
+  } finally {
+    s.close();
+  }
 });
 
 test('health and docs', async () => {

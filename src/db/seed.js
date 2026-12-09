@@ -16,7 +16,10 @@ export async function ensureAdmin() {
   if (existing) {
     await db.query("UPDATE users SET role = 'admin', is_active = true, password_hash = $2 WHERE id = $1", [existing.id, hash]);
   } else {
-    await db.query("INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'admin')", [config.admin.name, config.admin.email, hash]);
+    await db.query(
+      "INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'admin') ON CONFLICT (email) DO NOTHING",
+      [config.admin.name, config.admin.email, hash],
+    );
   }
   console.log(`[seed] Admin account ready: ${config.admin.email}`);
 }
