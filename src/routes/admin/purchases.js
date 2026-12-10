@@ -6,6 +6,7 @@ import { badRequest, notFound, conflict } from '../../lib/errors.js';
 import { dateStr, rangeToInstants } from '../../lib/dates.js';
 import { clearPublicCache } from '../../lib/cache.js';
 import { logActivity } from '../../lib/activity.js';
+import { listBatches } from '../../services/batches.js';
 
 // Purchases = buying goods from a supplier / workshop, recorded per category
 // (e.g. "50 hoodies at 120,000 each"). They count as spending in the reports.
@@ -21,6 +22,13 @@ function serializeItem(i) {
     quantity: i.quantity,
     unit_cost: Number(i.unit_cost),
     line_total: r2(Number(i.unit_cost) * i.quantity),
+    ...(i.products
+      ? {
+          allocated: i.products.reduce((n, p) => n + (p.batch_quantity || 0), 0),
+          remaining: i.quantity - i.products.reduce((n, p) => n + (p.batch_quantity || 0), 0),
+          products: i.products,
+        }
+      : {}),
     // Only on purchases recorded before the switch to categories:
     ...(i.product_name ? { product_id: i.product_id, product_name: i.product_name, size: i.size } : {}),
   };
@@ -53,6 +61,21 @@ async function load(id) {
      WHERE i.purchase_id = $1 ORDER BY i.category_name, i.product_name, i.size`,
     [id],
   );
+  // Products that came from each batch line
+  const linked = items.length
+    ? await db.many(
+        `SELECT id, name_ar, slug, batch_quantity, purchase_item_id, status FROM products
+         WHERE purchase_item_id = ANY($1::uuid[]) ORDER BY created_at`,
+        [items.map((i) => i.id)],
+      )
+    : [];
+  for (const i of items) {
+    if (i.category_id) {
+      i.products = linked
+        .filter((p) => p.purchase_item_id === i.id)
+        .map((p) => ({ id: p.id, name_ar: p.name_ar, status: p.status, batch_quantity: p.batch_quantity === null ? null : Number(p.batch_quantity) }));
+    }
+  }
   return serialize(p, items);
 }
 
@@ -102,6 +125,14 @@ router.get('/', async (req, res) => {
     meta: pageMeta(q.page, q.limit, Number(totals.n)),
     totals: { total_cost: Number(totals.total), units: Number(totals.units) },
   });
+});
+
+// GET /admin/purchases/batches?category_id=&exclude_product_id=&available=true
+// Batches (purchase lines) of a category with how many pieces are still not assigned to products.
+router.get('/batches', async (req, res) => {
+  const q = parse(z.object({ category_id: uuid, exclude_product_id: uuid.optional(), available: z.enum(['true', 'false']).optional() }), req.query);
+  const data = await listBatches({ categoryId: q.category_id, excludeProductId: q.exclude_product_id ?? null, onlyAvailable: q.available === 'true' });
+  res.json({ data });
 });
 
 router.get('/:id', async (req, res) => {

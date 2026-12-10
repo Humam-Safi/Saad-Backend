@@ -11,6 +11,7 @@ import { logActivity } from '../../lib/activity.js';
 import { imageUpload, requireFile } from '../../middleware/upload.js';
 import { getSettings } from '../../services/settings.js';
 import { PRODUCT_SELECT, findProduct, loadSizes, toAdminProduct } from '../../services/products.js';
+import { checkBatchLink } from '../../services/batches.js';
 
 const router = Router();
 
@@ -26,12 +27,18 @@ const productBody = z.object({
   name_en: optionalText(150),
   description_ar: optionalText(5000),
   description_en: optionalText(5000),
-  cost_price: money,
+  cost_price: money.optional(), // optional when a batch is chosen: its unit cost is used
   price: money,
   old_price: money.nullable().optional(),
   sizes: sizesField.default([]),
   status: z.enum(['active', 'draft']).default('active'),
   is_featured: z.boolean().default(false),
+  // Purchase batch (شروة) this product came from, and how many pieces of it.
+  purchase_item_id: uuid.nullable().optional(),
+  batch_quantity: z.preprocess(
+    (v) => (v === undefined ? undefined : v === '' || v === null ? null : Number(v)),
+    z.number({ invalid_type_error: 'يجب أن يكون رقماً' }).int('عدد صحيح').min(0, 'لا يمكن أن يكون سالباً').max(1000000).nullable().optional(),
+  ),
 });
 
 function checkPrices({ price, old_price }) {
@@ -123,12 +130,16 @@ router.post('/', async (req, res) => {
   const slug = await uniqueSlug('products', data.name_en || data.name_ar);
 
   const id = await db.tx(async (q) => {
+    const batch = await checkBatchLink(q, { purchaseItemId: data.purchase_item_id, categoryId: data.category_id, batchQuantity: data.batch_quantity });
+    const cost = data.cost_price ?? batch?.unit_cost;
+    if (cost === undefined) throw badRequest('سعر التكلفة مطلوب (أو اختار شروة)', { cost_price: 'حقل مطلوب' }, 'VALIDATION_ERROR');
     const { rows } = await q(
       `INSERT INTO products (category_id, slug, name_ar, name_en, description_ar, description_en, cost_price, price, old_price,
-                             status, is_featured, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) RETURNING id`,
+                             status, is_featured, created_by, updated_by, purchase_item_id, batch_quantity)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14) RETURNING id`,
       [data.category_id, slug, data.name_ar, data.name_en ?? null, data.description_ar ?? null, data.description_en ?? null,
-        data.cost_price, data.price, data.old_price ?? null, data.status, data.is_featured, req.user.id],
+        cost, data.price, data.old_price ?? null, data.status, data.is_featured, req.user.id,
+        batch ? batch.id : null, batch ? data.batch_quantity ?? null : null],
     );
     await replaceSizes(q, rows[0].id, data.sizes);
     return rows[0].id;
@@ -154,12 +165,33 @@ router.patch('/:id', async (req, res) => {
   const slug = nameChanged ? await uniqueSlug('products', data.name_en ?? current.name_en ?? data.name_ar ?? current.name_ar, id) : current.slug;
 
   await db.tx(async (q) => {
-    const fields = ['category_id', 'name_ar', 'name_en', 'description_ar', 'description_en', 'cost_price', 'price', 'old_price', 'status', 'is_featured'];
+    // Batch link: validate whenever the category, the batch or its quantity changes.
+    const categoryId = data.category_id ?? current.category_id;
+    const purchaseItemId = data.purchase_item_id !== undefined ? data.purchase_item_id : current.purchase_item_id;
+    let batchQuantity = data.batch_quantity !== undefined ? data.batch_quantity : current.batch_quantity;
+    if (!purchaseItemId) batchQuantity = null;
+    const batchTouched = data.category_id !== undefined || data.purchase_item_id !== undefined || data.batch_quantity !== undefined;
+    const patch = { ...data };
+    if (batchTouched) {
+      const batch = await checkBatchLink(q, {
+        purchaseItemId,
+        categoryId,
+        batchQuantity,
+        productId: id,
+        currentPurchaseItemId: current.purchase_item_id,
+      });
+      patch.purchase_item_id = purchaseItemId ?? null;
+      patch.batch_quantity = batchQuantity ?? null;
+      // Newly chosen batch without an explicit cost: take the batch's unit cost.
+      if (batch && purchaseItemId !== current.purchase_item_id && data.cost_price === undefined) patch.cost_price = batch.unit_cost;
+    }
+
+    const fields = ['category_id', 'name_ar', 'name_en', 'description_ar', 'description_en', 'cost_price', 'price', 'old_price', 'status', 'is_featured', 'purchase_item_id', 'batch_quantity'];
     const sets = ['slug = $2', 'updated_by = $3', 'updated_at = now()'];
     const values = [id, slug, req.user.id];
     for (const f of fields) {
-      if (data[f] !== undefined) {
-        values.push(data[f]);
+      if (patch[f] !== undefined) {
+        values.push(patch[f]);
         sets.push(`${f} = $${values.length}`);
       }
     }
@@ -248,8 +280,8 @@ router.post('/:id/duplicate', async (req, res) => {
   const newId = await db.tx(async (q) => {
     const { rows } = await q(
       `INSERT INTO products (category_id, slug, name_ar, name_en, description_ar, description_en, cost_price, price, old_price,
-                             status, is_featured, created_by, updated_by)
-       SELECT category_id, $2::text, $3::text, $4::text, description_ar, description_en, cost_price, price, old_price, 'draft', false, $5::uuid, $5::uuid
+                             status, is_featured, created_by, updated_by, purchase_item_id)
+       SELECT category_id, $2::text, $3::text, $4::text, description_ar, description_en, cost_price, price, old_price, 'draft', false, $5::uuid, $5::uuid, purchase_item_id
        FROM products WHERE id = $1 RETURNING id`,
       [id, slug, nameAr, nameEn, req.user.id],
     );

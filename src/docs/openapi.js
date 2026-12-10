@@ -37,6 +37,8 @@ const ProductInput = {
     },
     status: { type: 'string', enum: ['active', 'draft'], default: 'active' },
     is_featured: { type: 'boolean', default: false },
+    purchase_item_id: { type: 'string', format: 'uuid', nullable: true, description: 'الشروة (سطر شراء من نفس الفئة). إذا ما بعتت cost_price بيتعبّى من تكلفة القطعة بالشروة' },
+    batch_quantity: { type: 'integer', nullable: true, description: 'كم قطعة من هالمنتج من الشروة. ما بيصير أكثر من المتبقي فيها', example: 12 },
   },
 };
 
@@ -250,6 +252,13 @@ export const openapi = {
           },
         }),
         responses: created(),
+      }),
+    },
+    '/admin/purchases/batches': {
+      get: op('Admin · Purchases', 'شروات فئة معيّنة مع المتبقي منها', {
+        description: 'كل سطر شراء = شروة. remaining = الكمية − مجموع batch_quantity للمنتجات المربوطة فيها.',
+        security: admin,
+        parameters: [p('category_id', 'query', { type: 'string', format: 'uuid' }, undefined, true), p('exclude_product_id', 'query', { type: 'string', format: 'uuid' }, 'لا تحسب كمية هالمنتج (وقت التعديل)'), p('available', 'query', { type: 'boolean' }, 'true = اللي فيها متبقي بس')],
       }),
     },
     '/admin/purchases/{id}': { get: op('Admin · Purchases', 'تفاصيل شراء', { security: admin, parameters: [idPath] }) },

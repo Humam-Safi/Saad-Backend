@@ -82,6 +82,20 @@ export function toAdminProduct(row, sizes, { usdRate } = {}) {
     },
     sizes,
     total_stock: totalStock,
+    purchase_item_id: row.purchase_item_id ?? null,
+    batch_quantity: row.batch_quantity ?? null,
+    batch: row.purchase_item_id
+      ? {
+          purchase_item_id: row.purchase_item_id,
+          purchase_id: row.batch_purchase_id,
+          purchase_number: row.batch_purchase_number,
+          purchased_at: row.batch_purchased_at,
+          supplier: row.batch_supplier,
+          status: row.batch_status,
+          quantity: Number(row.batch_total),
+          unit_cost: Number(row.batch_unit_cost),
+        }
+      : null,
     stock_value_cost: Math.round(totalStock * cost * 100) / 100,
     status: row.status,
     is_featured: row.is_featured,
@@ -91,9 +105,14 @@ export function toAdminProduct(row, sizes, { usdRate } = {}) {
 }
 
 export const PRODUCT_SELECT = `
-  SELECT p.*, c.slug AS category_slug, c.name_ar AS category_name_ar, c.name_en AS category_name_en
+  SELECT p.*, c.slug AS category_slug, c.name_ar AS category_name_ar, c.name_en AS category_name_en,
+         bi.quantity AS batch_total, bi.unit_cost AS batch_unit_cost,
+         bp.id AS batch_purchase_id, bp.number AS batch_purchase_number, bp.purchased_at AS batch_purchased_at,
+         bp.supplier AS batch_supplier, bp.status AS batch_status
   FROM products p
-  LEFT JOIN categories c ON c.id = p.category_id`;
+  LEFT JOIN categories c ON c.id = p.category_id
+  LEFT JOIN purchase_items bi ON bi.id = p.purchase_item_id
+  LEFT JOIN purchases bp ON bp.id = bi.purchase_id`;
 
 export async function findProduct(idOrSlug, { publicOnly = false } = {}) {
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrSlug);

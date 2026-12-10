@@ -430,3 +430,83 @@ test('settings exchange rate shows USD prices', async () => {
   const act = await call('GET', '/api/v1/admin/activity?action=sale', { token: adminToken });
   assert.ok(act.data.data.length >= 2);
 });
+
+test('products can come from a purchase batch (شروة)', async () => {
+  const buy = await call('POST', '/api/v1/admin/purchases', {
+    token: adminToken,
+    body: { supplier: 'ورشة', items: [{ category_id: ctx.catId, quantity: 20, unit_cost: 130000 }, { category_id: ctx.cat2Id, quantity: 5, unit_cost: 60000 }] },
+  });
+  assert.equal(buy.status, 201);
+  const hoodieLine = buy.data.purchase.items.find((i) => i.category_id === ctx.catId);
+  const pantsLine = buy.data.purchase.items.find((i) => i.category_id === ctx.cat2Id);
+
+  // Batches of the hoodies category
+  const b1 = await call('GET', `/api/v1/admin/purchases/batches?category_id=${ctx.catId}`, { token: adminToken });
+  assert.equal(b1.status, 200);
+  const batch = b1.data.data.find((b) => b.purchase_item_id === hoodieLine.id);
+  assert.equal(batch.remaining, 20);
+  assert.equal(batch.unit_cost, 130000);
+
+  // Create a product from the batch without a cost price: cost comes from the batch
+  const p1 = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: { category_id: ctx.catId, name_ar: 'هودي من الشروة', price: 200000, purchase_item_id: hoodieLine.id, batch_quantity: 12, sizes: [{ size: 'M', stock: 6 }, { size: 'L', stock: 6 }] },
+  });
+  assert.equal(p1.status, 201, JSON.stringify(p1.data));
+  assert.equal(p1.data.product.cost_price, 130000);
+  assert.equal(p1.data.product.batch_quantity, 12);
+  assert.equal(p1.data.product.batch.purchase_number, buy.data.purchase.number);
+  assert.ok(!JSON.stringify((await call('GET', `/api/v1/products/${p1.data.product.id}`)).data).includes('batch'), 'no batch info for customers');
+
+  const b2 = await call('GET', `/api/v1/admin/purchases/batches?category_id=${ctx.catId}`, { token: adminToken });
+  assert.equal(b2.data.data.find((b) => b.purchase_item_id === hoodieLine.id).remaining, 8);
+
+  // More than what's left → refused
+  const tooMany = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: { category_id: ctx.catId, name_ar: 'هودي تاني', price: 200000, purchase_item_id: hoodieLine.id, batch_quantity: 9 },
+  });
+  assert.equal(tooMany.status, 409);
+  assert.equal(tooMany.data.error.code, 'BATCH_QUANTITY_EXCEEDED');
+  assert.equal(tooMany.data.error.details.remaining, 8);
+
+  // Batch from another category → refused
+  const wrongCat = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: { category_id: ctx.catId, name_ar: 'هودي غلط', cost_price: 1, price: 2, purchase_item_id: pantsLine.id },
+  });
+  assert.equal(wrongCat.status, 400);
+  assert.equal(wrongCat.data.error.code, 'BATCH_CATEGORY_MISMATCH');
+
+  // No batch and no cost → cost required
+  const noCost = await call('POST', '/api/v1/admin/products', { token: adminToken, body: { category_id: ctx.catId, name_ar: 'x', price: 2 } });
+  assert.equal(noCost.status, 400);
+
+  // Editing the same product can keep its own 12 (not counted against itself)
+  const edit = await call('PATCH', `/api/v1/admin/products/${p1.data.product.id}`, { token: adminToken, body: { batch_quantity: 20 } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.data));
+  assert.equal(edit.data.product.batch_quantity, 20);
+  const over = await call('PATCH', `/api/v1/admin/products/${p1.data.product.id}`, { token: adminToken, body: { batch_quantity: 21 } });
+  assert.equal(over.status, 409);
+
+  // Purchase details list the products of each batch
+  const detail = await call('GET', `/api/v1/admin/purchases/${buy.data.purchase.id}`, { token: adminToken });
+  const line = detail.data.purchase.items.find((i) => i.id === hoodieLine.id);
+  assert.equal(line.allocated, 20);
+  assert.equal(line.remaining, 0);
+  assert.equal(line.products[0].name_ar, 'هودي من الشروة');
+
+  // Unlinking frees the pieces
+  const unlink = await call('PATCH', `/api/v1/admin/products/${p1.data.product.id}`, { token: adminToken, body: { purchase_item_id: null } });
+  assert.equal(unlink.data.product.batch, null);
+  assert.equal(unlink.data.product.batch_quantity, null);
+  assert.equal(unlink.data.product.cost_price, 130000, 'cost stays as it was');
+  const b3 = await call('GET', `/api/v1/admin/purchases/batches?category_id=${ctx.catId}&available=true`, { token: adminToken });
+  assert.equal(b3.data.data.find((b) => b.purchase_item_id === hoodieLine.id).remaining, 20);
+
+  // Duplicating keeps the batch link (pieces not set yet)
+  await call('PATCH', `/api/v1/admin/products/${p1.data.product.id}`, { token: adminToken, body: { purchase_item_id: hoodieLine.id, batch_quantity: 5 } });
+  const dup = await call('POST', `/api/v1/admin/products/${p1.data.product.id}/duplicate`, { token: adminToken, body: { name_ar: 'هودي من الشروة 2' } });
+  assert.equal(dup.data.product.purchase_item_id, hoodieLine.id);
+  assert.equal(dup.data.product.batch_quantity, null);
+});
