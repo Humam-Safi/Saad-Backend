@@ -574,3 +574,60 @@ test('customer reviews: submit, moderate, show publicly', async () => {
   const forbidden = await call('PATCH', `/api/v1/admin/reviews/${r1.data.review.id}`, { token: login.data.access_token, body: { status: 'hidden' } });
   assert.equal(forbidden.status, 403);
 });
+
+test('colors: products from the same batch are offered as colors of each other', async () => {
+  const buy = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { items: [{ category_id: ctx.catId, quantity: 30, unit_cost: 100000 }] } });
+  const line = buy.data.purchase.items[0];
+  const mk = (name_ar, extra = {}) =>
+    call('POST', '/api/v1/admin/products', {
+      token: adminToken,
+      body: { category_id: ctx.catId, name_ar, price: 180000, purchase_item_id: line.id, batch_quantity: 5, sizes: [{ size: 'M', stock: 2 }], ...extra },
+    });
+
+  const bad = await mk('لون غلط', { color_hex: 'green' });
+  assert.equal(bad.status, 400);
+  assert.ok(bad.data.error.details.color_hex);
+
+  const black = await mk('هودي سادة أسود', { color_name: 'أسود', color_hex: '#111111' });
+  assert.equal(black.status, 201);
+  assert.equal(black.data.product.color_hex, '#111111');
+  const olive = await mk('هودي سادة زيتي', { color_name: 'زيتي', color_hex: '#4A5D3A', sizes: [{ size: 'M', stock: 0 }] });
+  assert.equal(olive.data.product.color_hex, '#4a5d3a', 'hex is normalized');
+  // A draft color is not offered
+  await mk('هودي سادة بيج', { color_name: 'بيج', color_hex: '#d8c7a5', status: 'draft' });
+  // Duplicate for another color keeps the batch and takes the new color
+  const dup = await call('POST', `/api/v1/admin/products/${black.data.product.id}/duplicate`, { token: adminToken, body: { name_ar: 'هودي سادة كحلي', color_name: 'كحلي', color_hex: '#1f2a44' } });
+  assert.equal(dup.data.product.purchase_item_id, line.id);
+  assert.equal(dup.data.product.color_name, 'كحلي');
+  assert.equal(dup.data.product.status, 'draft');
+  await call('PATCH', `/api/v1/admin/products/${dup.data.product.id}`, { token: adminToken, body: { status: 'active' } });
+
+  const page = await call('GET', `/api/v1/products/${black.data.product.slug}`);
+  assert.equal(page.status, 200);
+  const colors = page.data.data.colors;
+  assert.deepEqual(colors.map((c) => c.color_name), ['أسود', 'زيتي', 'كحلي']);
+  assert.equal(colors.find((c) => c.is_current).id, black.data.product.id);
+  assert.equal(colors.find((c) => c.color_name === 'زيتي').in_stock, false);
+  assert.deepEqual(page.data.data.color, { name: 'أسود', hex: '#111111' });
+  assert.ok(!page.data.related.some((r) => colors.some((c) => c.id === r.id)), 'other colors are not repeated in related');
+  assert.ok(!JSON.stringify(page.data).includes('cost'), 'no cost data');
+
+  // The catalog list carries the colors too (for swatches on cards)
+  const list = await call('GET', '/api/v1/products?limit=60');
+  const card = list.data.data.find((p) => p.id === olive.data.product.id);
+  assert.equal(card.colors.length, 3);
+  assert.equal(card.colors.find((c) => c.is_current).id, olive.data.product.id);
+
+  // A product without a batch has no color choices
+  const solo = list.data.data.find((p) => p.id === ctx.productId);
+  assert.deepEqual(solo?.colors ?? [], []);
+
+  // Admin can list the colors of one batch
+  const sameBatch = await call('GET', `/api/v1/admin/products?batch=${line.id}`, { token: adminToken });
+  assert.equal(sameBatch.data.data.length, 4);
+
+  // Clearing the color
+  const cleared = await call('PATCH', `/api/v1/admin/products/${black.data.product.id}`, { token: adminToken, body: { color_name: '', color_hex: '' } });
+  assert.equal(cleared.data.product.color_hex, null);
+  assert.equal(cleared.data.product.color_name, null);
+});

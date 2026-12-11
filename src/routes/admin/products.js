@@ -33,6 +33,12 @@ const productBody = z.object({
   sizes: sizesField.default([]),
   status: z.enum(['active', 'draft']).default('active'),
   is_featured: z.boolean().default(false),
+  // Color of this product (each color is its own product). Shown as a swatch on the product page.
+  color_name: optionalText(40),
+  color_hex: z.preprocess(
+    (v) => (v === '' ? null : typeof v === 'string' ? v.trim().toLowerCase() : v),
+    z.string().regex(/^#[0-9a-f]{6}$/, 'لون غير صالح (مثال: #384c40)').nullable().optional(),
+  ),
   // Purchase batch (شروة) this product came from, and how many pieces of it.
   purchase_item_id: uuid.nullable().optional(),
   batch_quantity: z.preprocess(
@@ -65,7 +71,7 @@ async function respondProduct(res, id, status = 200) {
   res.status(status).json({ product: toAdminProduct(row, sizes.get(id), { usdRate: usd_rate }) });
 }
 
-// GET /admin/products?search=&category=&status=&stock=in_stock|out_of_stock|low_stock&sort=&page=&limit=
+// GET /admin/products?search=&category=&status=&batch=&stock=in_stock|out_of_stock|low_stock&sort=&page=&limit=
 router.get('/', async (req, res) => {
   const q = parse(
     z.object({
@@ -76,6 +82,7 @@ router.get('/', async (req, res) => {
       stock: z.enum(['in_stock', 'out_of_stock', 'low_stock']).optional(),
       featured: bool.optional(),
       on_sale: bool.optional(),
+      batch: uuid.optional(), // purchase_item_id: the colors of one model
       sort: z.enum(['newest', 'oldest', 'name', 'price_asc', 'price_desc', 'stock_asc', 'stock_desc', 'margin_desc']).default('newest'),
     }),
     req.query,
@@ -89,6 +96,7 @@ router.get('/', async (req, res) => {
   }
   if (q.category) where.push(`p.category_id = ${push(q.category)}`);
   if (q.status) where.push(`p.status = ${push(q.status)}`);
+  if (q.batch) where.push(`p.purchase_item_id = ${push(q.batch)}`);
   if (q.featured !== undefined) where.push(`p.is_featured = ${push(q.featured)}`);
   if (q.on_sale === true) where.push('p.discount_percent > 0');
   if (q.stock === 'in_stock') where.push(`${totalStock} > 0`);
@@ -135,11 +143,11 @@ router.post('/', async (req, res) => {
     if (cost === undefined) throw badRequest('سعر التكلفة مطلوب (أو اختار شروة)', { cost_price: 'حقل مطلوب' }, 'VALIDATION_ERROR');
     const { rows } = await q(
       `INSERT INTO products (category_id, slug, name_ar, name_en, description_ar, description_en, cost_price, price, old_price,
-                             status, is_featured, created_by, updated_by, purchase_item_id, batch_quantity)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14) RETURNING id`,
+                             status, is_featured, created_by, updated_by, purchase_item_id, batch_quantity, color_name, color_hex)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16) RETURNING id`,
       [data.category_id, slug, data.name_ar, data.name_en ?? null, data.description_ar ?? null, data.description_en ?? null,
         cost, data.price, data.old_price ?? null, data.status, data.is_featured, req.user.id,
-        batch ? batch.id : null, batch ? data.batch_quantity ?? null : null],
+        batch ? batch.id : null, batch ? data.batch_quantity ?? null : null, data.color_name ?? null, data.color_hex ?? null],
     );
     await replaceSizes(q, rows[0].id, data.sizes);
     return rows[0].id;
@@ -186,7 +194,7 @@ router.patch('/:id', async (req, res) => {
       if (batch && purchaseItemId !== current.purchase_item_id && data.cost_price === undefined) patch.cost_price = batch.unit_cost;
     }
 
-    const fields = ['category_id', 'name_ar', 'name_en', 'description_ar', 'description_en', 'cost_price', 'price', 'old_price', 'status', 'is_featured', 'purchase_item_id', 'batch_quantity'];
+    const fields = ['category_id', 'name_ar', 'name_en', 'description_ar', 'description_en', 'cost_price', 'price', 'old_price', 'status', 'is_featured', 'purchase_item_id', 'batch_quantity', 'color_name', 'color_hex'];
     const sets = ['slug = $2', 'updated_by = $3', 'updated_at = now()'];
     const values = [id, slug, req.user.id];
     for (const f of fields) {
@@ -267,10 +275,11 @@ router.delete('/:id/images/:kind', async (req, res) => {
 });
 
 // POST /admin/products/:id/duplicate — quick way to add the same model in another color.
-// Copies text, prices, category and the size list (stock reset to 0). Images are not copied. Saved as draft.
+// Copies text, prices, category, batch and the size list (stock reset to 0). Images and color are not copied
+// (send color_name / color_hex for the new color). Saved as draft.
 router.post('/:id/duplicate', async (req, res) => {
   const id = parse(uuid, req.params.id);
-  const body = parse(z.object({ name_ar: requiredText(150).optional(), name_en: optionalText(150) }), req.body);
+  const body = parse(z.object({ name_ar: requiredText(150).optional(), name_en: optionalText(150), color_name: productBody.shape.color_name, color_hex: productBody.shape.color_hex }), req.body);
   const src = await db.one('SELECT * FROM products WHERE id = $1', [id]);
   if (!src) throw notFound('المنتج غير موجود');
   const nameAr = body.name_ar || `${src.name_ar} (نسخة)`;
@@ -280,10 +289,10 @@ router.post('/:id/duplicate', async (req, res) => {
   const newId = await db.tx(async (q) => {
     const { rows } = await q(
       `INSERT INTO products (category_id, slug, name_ar, name_en, description_ar, description_en, cost_price, price, old_price,
-                             status, is_featured, created_by, updated_by, purchase_item_id)
-       SELECT category_id, $2::text, $3::text, $4::text, description_ar, description_en, cost_price, price, old_price, 'draft', false, $5::uuid, $5::uuid, purchase_item_id
+                             status, is_featured, created_by, updated_by, purchase_item_id, color_name, color_hex)
+       SELECT category_id, $2::text, $3::text, $4::text, description_ar, description_en, cost_price, price, old_price, 'draft', false, $5::uuid, $5::uuid, purchase_item_id, $6::text, $7::text
        FROM products WHERE id = $1 RETURNING id`,
-      [id, slug, nameAr, nameEn, req.user.id],
+      [id, slug, nameAr, nameEn, req.user.id, body.color_name ?? null, body.color_hex ?? null],
     );
     await q('INSERT INTO product_sizes (product_id, size, stock) SELECT $2::uuid, size, 0 FROM product_sizes WHERE product_id = $1::uuid', [id, rows[0].id]);
     return rows[0].id;

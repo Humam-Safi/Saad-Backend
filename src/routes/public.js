@@ -6,7 +6,7 @@ import { pageQuery, pageMeta, sqlParams } from '../lib/pagination.js';
 import { notFound } from '../lib/errors.js';
 import { publicCache } from '../lib/cache.js';
 import { getSettings } from '../services/settings.js';
-import { PRODUCT_SELECT, findProduct, loadSizes, pickLang, toPublicProduct } from '../services/products.js';
+import { PRODUCT_SELECT, attachColors, findProduct, loadSizes, pickLang, toPublicProduct } from '../services/products.js';
 
 const router = Router();
 // Cache only these public GET routes (never mount the cache with router.use: this router sits at '/').
@@ -110,8 +110,9 @@ router.get('/products', cached, async (req, res) => {
 
   const sizes = await loadSizes(rows.map((r) => r.id));
   const { usd_rate } = await getSettings();
+  const data = await attachColors(rows.map((r) => toPublicProduct(r, sizes.get(r.id), { lang, usdRate: usd_rate })), rows, { lang });
   res.json({
-    data: rows.map((r) => toPublicProduct(r, sizes.get(r.id), { lang, usdRate: usd_rate })),
+    data,
     meta: pageMeta(q.page, q.limit, total),
   });
 });
@@ -150,19 +151,20 @@ router.get('/products/:idOrSlug', cached, async (req, res) => {
   const row = await findProduct(req.params.idOrSlug, { publicOnly: true });
   if (!row) throw notFound('المنتج غير موجود');
 
+  // Related: same category, minus the other colors of this model (they are shown as color choices).
   const related = await db.many(
     `${PRODUCT_SELECT}
      WHERE p.status = 'active' AND c.is_active = true AND p.category_id = $1 AND p.id <> $2
+       AND ($3::uuid IS NULL OR p.purchase_item_id IS DISTINCT FROM $3::uuid)
      ORDER BY ${STOCK_FIRST}, p.created_at DESC LIMIT 8`,
-    [row.category_id, row.id],
+    [row.category_id, row.id, row.purchase_item_id ?? null],
   );
   const sizes = await loadSizes([row.id, ...related.map((r) => r.id)]);
   const { usd_rate } = await getSettings();
   const opts = { lang, usdRate: usd_rate };
-  res.json({
-    data: toPublicProduct(row, sizes.get(row.id), opts),
-    related: related.map((r) => toPublicProduct(r, sizes.get(r.id), opts)),
-  });
+  const [data] = await attachColors([toPublicProduct(row, sizes.get(row.id), opts)], [row], { lang });
+  const relatedData = await attachColors(related.map((r) => toPublicProduct(r, sizes.get(r.id), opts)), related, { lang });
+  res.json({ data, related: relatedData });
 });
 
 export default router;

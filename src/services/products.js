@@ -51,8 +51,49 @@ export function toPublicProduct(row, sizes, { lang, usdRate }) {
     })),
     in_stock: totalStock > 0,
     is_featured: row.is_featured,
+    color: row.color_name || row.color_hex ? { name: row.color_name, hex: row.color_hex } : null,
+    // Other colors of the same model (products from the same purchase batch). Filled by attachColors().
+    colors: [],
     created_at: row.created_at,
   };
+}
+
+/**
+ * Adds `colors` to public products: every visible product from the same purchase batch (شروة),
+ * the product itself included, oldest first. Empty when the model has a single color.
+ */
+export async function attachColors(products, rows, { lang, currentId } = {}) {
+  const batchOf = new Map(rows.map((r) => [r.id, r.purchase_item_id]));
+  const batchIds = [...new Set(rows.map((r) => r.purchase_item_id).filter(Boolean))];
+  if (!batchIds.length) return products;
+  const siblings = await db.many(
+    `SELECT p.id, p.slug, p.purchase_item_id, p.name_ar, p.name_en, p.color_name, p.color_hex, p.real_image_url, p.ai_image_url,
+            EXISTS (SELECT 1 FROM product_sizes s WHERE s.product_id = p.id AND s.stock > 0) AS in_stock
+     FROM products p JOIN categories c ON c.id = p.category_id
+     WHERE p.purchase_item_id = ANY($1::uuid[]) AND p.status = 'active' AND c.is_active = true
+     ORDER BY p.created_at, p.id`,
+    [batchIds],
+  );
+  const groups = new Map();
+  for (const sib of siblings) {
+    if (!groups.has(sib.purchase_item_id)) groups.set(sib.purchase_item_id, []);
+    groups.get(sib.purchase_item_id).push(sib);
+  }
+  for (const product of products) {
+    const group = groups.get(batchOf.get(product.id)) || [];
+    if (group.length < 2) continue;
+    product.colors = group.map((sib) => ({
+      id: sib.id,
+      slug: sib.slug,
+      name: localized(sib, 'name', lang),
+      color_name: sib.color_name,
+      color_hex: sib.color_hex,
+      image: imageVariants(sib.real_image_url || sib.ai_image_url)?.thumb ?? null,
+      in_stock: sib.in_stock,
+      is_current: sib.id === (currentId ?? product.id),
+    }));
+  }
+  return products;
 }
 
 /** Admin product: everything, including cost, stock and margin. */
@@ -82,6 +123,8 @@ export function toAdminProduct(row, sizes, { usdRate } = {}) {
     },
     sizes,
     total_stock: totalStock,
+    color_name: row.color_name ?? null,
+    color_hex: row.color_hex ?? null,
     purchase_item_id: row.purchase_item_id ?? null,
     batch_quantity: row.batch_quantity ?? null,
     batch: row.purchase_item_id

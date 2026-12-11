@@ -39,6 +39,8 @@ const ProductInput = {
     is_featured: { type: 'boolean', default: false },
     purchase_item_id: { type: 'string', format: 'uuid', nullable: true, description: 'الشروة (سطر شراء من نفس الفئة). إذا ما بعتت cost_price بيتعبّى من تكلفة القطعة بالشروة' },
     batch_quantity: { type: 'integer', nullable: true, description: 'كم قطعة من هالمنتج من الشروة. ما بيصير أكثر من المتبقي فيها', example: 12 },
+    color_name: { type: 'string', nullable: true, description: 'اسم اللون اللي بيشوفه الزبون', example: 'زيتي' },
+    color_hex: { type: 'string', nullable: true, description: 'لون الدائرة بصفحة المنتج (#RRGGBB)', example: '#4a5d3a' },
   },
 };
 
@@ -127,7 +129,12 @@ export const openapi = {
       }),
     },
     '/products/filters': { get: op('Catalog', 'خيارات لوحة الفلترة (نطاق السعر، المقاسات المتوفرة)', { parameters: [p('category'), p('search')] }) },
-    '/products/{idOrSlug}': { get: op('Catalog', 'صفحة المنتج + منتجات مشابهة', { parameters: [p('idOrSlug', 'path'), lang] }) },
+    '/products/{idOrSlug}': {
+      get: op('Catalog', 'صفحة المنتج + ألوانه + منتجات مشابهة', {
+        description: '`data.colors` = كل المنتجات المنشورة من نفس الشروة (نفس الموديل بألوان تانية)، مع المنتج نفسه (`is_current: true`). إذا الموديل إله لون واحد بتكون فاضية. نفس الحقل موجود بقائمة `/products` لتعرض دوائر الألوان على الكروت. الألوان التانية ما بتتكرر بـ `related`.',
+        parameters: [p('idOrSlug', 'path'), lang],
+      }),
+    },
 
     // ---------- Cart ----------
     '/cart': {
@@ -221,7 +228,7 @@ export const openapi = {
       patch: op('Admin · Products', 'تعديل سريع لعدد مقاس', { description: '`{ "stock": 10 }` لتحديد العدد، أو `{ "adjust": -2 }` للزيادة/النقص', security: admin, parameters: [idPath, p('size', 'path', { type: 'string', enum: SIZES })], requestBody: json({ type: 'object', properties: { stock: { type: 'integer' }, adjust: { type: 'integer' } } }) }),
       delete: op('Admin · Products', 'إزالة مقاس من المنتج', { security: admin, parameters: [idPath, p('size', 'path', { type: 'string', enum: SIZES })] }),
     },
-    '/admin/products/{id}/duplicate': { post: op('Admin · Products', 'نسخ منتج (لإضافة نفس الموديل بلون تاني)', { description: 'بينسخ النصوص والأسعار والفئة والمقاسات (العدد = 0) كمسودة، بدون الصور.', security: admin, parameters: [idPath], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { name_ar: { type: 'string', example: 'هودي سادة أسود' }, name_en: { type: 'string' } } } } } }, responses: created() }) },
+    '/admin/products/{id}/duplicate': { post: op('Admin · Products', 'نسخ منتج (لإضافة نفس الموديل بلون تاني)', { description: 'بينسخ النصوص والأسعار والفئة والشروة والمقاسات (العدد = 0) كمسودة، بدون الصور. ابعت اسم ولون النسخة الجديدة.', security: admin, parameters: [idPath], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { name_ar: { type: 'string', example: 'هودي سادة أسود' }, name_en: { type: 'string' }, color_name: { type: 'string', example: 'أسود' }, color_hex: { type: 'string', example: '#111111' } } } } } }, responses: created() }) },
 
     // ---------- Admin: order requests ----------
     '/admin/order-requests': { get: op('Admin · Order requests', 'الطلبات الواردة من التطبيق', { security: admin, parameters: [...page, p('status', 'query', { type: 'string', enum: ['new', 'contacted', 'converted', 'cancelled'] }), p('search'), ...range] }) },
