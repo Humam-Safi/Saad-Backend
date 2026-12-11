@@ -219,6 +219,7 @@ router.get('/dashboard', async (req, res) => {
               (SELECT COUNT(*) FROM products WHERE status = 'active') AS active_products,
               (SELECT COUNT(*) FROM products WHERE status = 'draft') AS draft_products,
               (SELECT COUNT(*) FROM users WHERE role = 'customer') AS customers,
+              (SELECT COUNT(*) FROM reviews WHERE status = 'pending') AS pending_reviews,
               (SELECT COUNT(*) FROM product_sizes ps JOIN products p ON p.id = ps.product_id WHERE p.status = 'active' AND ps.stock <= $1) AS low_stock_sizes`,
       [config.lowStockThreshold],
     ),

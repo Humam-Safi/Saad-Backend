@@ -75,6 +75,7 @@ export const openapi = {
     { name: 'Catalog', description: 'تطبيق الزبون — عرض المنتجات (بدون سعر التكلفة)' },
     { name: 'Cart', description: 'تطبيق الزبون — السلة وإرسال الطلب' },
     { name: 'Me', description: 'حساب الزبون' },
+    { name: 'Reviews', description: 'آراء العملاء — كتابة رأي وتقييم بالنجوم، وعرض الآراء المعتمدة' },
     { name: 'Admin · Dashboard', description: 'الملخصات والتقارير' },
     { name: 'Admin · Users' },
     { name: 'Admin · Categories' },
@@ -82,6 +83,7 @@ export const openapi = {
     { name: 'Admin · Order requests', description: 'الطلبات الواردة من التطبيق' },
     { name: 'Admin · Sales', description: 'المبيعات (بتنسجل يدوياً)' },
     { name: 'Admin · Purchases', description: 'شراء البضاعة حسب الفئة (مصاريف، ما بيغيّر مخزون المنتجات)' },
+    { name: 'Admin · Reviews', description: 'مراجعة آراء العملاء: اعتماد، إخفاء، تثبيت، رد' },
     { name: 'Admin · Settings' },
   ],
   paths: {
@@ -93,6 +95,17 @@ export const openapi = {
     '/auth/logout-all': { post: op('Auth', 'تسجيل الخروج من كل الأجهزة', { security: user }) },
 
     // ---------- Catalog ----------
+    '/reviews': {
+      get: op('Reviews', 'الآراء المعتمدة (المثبّتة أولاً) مع متوسط التقييم وتوزيع النجوم', {
+        parameters: [...page.map((x) => (x.name === 'limit' ? { ...x, schema: { type: 'integer', default: 12, maximum: 50 } } : x)), p('rating', 'query', { type: 'integer', minimum: 1, maximum: 5 }, 'عدد نجوم معيّن')],
+      }),
+      post: op('Reviews', 'كتابة رأي وتقييم (بدون حساب)', {
+        description: 'الرأي بينحفظ بحالة `pending` وما بيظهر إلا بعد ما الأدمن يعتمده. الحد: 5 آراء بالساعة لكل جهاز. إذا الزبون مسجّل دخول، `customer_name` اختياري.',
+        parameters: [{ name: 'Authorization', in: 'header', required: false, schema: { type: 'string' }, description: 'اختياري' }],
+        requestBody: json({ type: 'object', required: ['customer_name', 'rating', 'comment'], properties: { customer_name: { type: 'string', example: 'سامي' }, rating: { type: 'integer', minimum: 1, maximum: 5, example: 5 }, comment: { type: 'string', example: 'القماش ممتاز والتوصيل سريع' }, city: { type: 'string', example: 'حمص' }, order_number: { type: 'integer', example: 1034, description: 'اختياري — إذا صحيح بيطلع "طلب مؤكد"' } } }),
+        responses: created(),
+      }),
+    },
     '/settings': { get: op('Catalog', 'معلومات المتجر، سعر الصرف، قائمة المقاسات') },
     '/categories': { get: op('Catalog', 'الفئات الظاهرة مع عدد المنتجات', { parameters: [lang] }) },
     '/products': {
@@ -263,6 +276,22 @@ export const openapi = {
     },
     '/admin/purchases/{id}': { get: op('Admin · Purchases', 'تفاصيل شراء', { security: admin, parameters: [idPath] }) },
     '/admin/purchases/{id}/void': { post: op('Admin · Purchases', 'إلغاء شراء', { security: admin, parameters: [idPath] }) },
+
+    // ---------- Admin: reviews ----------
+    '/admin/reviews': {
+      get: op('Admin · Reviews', 'كل الآراء مع عدّاد لكل حالة', {
+        security: admin,
+        parameters: [...page, p('status', 'query', { type: 'string', enum: ['pending', 'approved', 'hidden'] }), p('rating', 'query', { type: 'integer', minimum: 1, maximum: 5 }), p('featured', 'query', { type: 'boolean' }), p('search', 'query', { type: 'string' }, 'بالاسم أو النص أو المدينة')],
+      }),
+    },
+    '/admin/reviews/{id}': {
+      patch: op('Admin · Reviews', 'اعتماد / إخفاء / تثبيت / رد المتجر', {
+        security: admin,
+        parameters: [idPath],
+        requestBody: json({ type: 'object', properties: { status: { type: 'string', enum: ['pending', 'approved', 'hidden'] }, is_featured: { type: 'boolean', description: 'بيطلع بأول القائمة وبالصفحة الرئيسية' }, admin_reply: { type: 'string', nullable: true } } }),
+      }),
+      delete: op('Admin · Reviews', 'حذف رأي نهائياً', { security: admin, parameters: [idPath] }),
+    },
 
     // ---------- Admin: settings ----------
     '/admin/settings': {

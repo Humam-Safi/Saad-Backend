@@ -4,6 +4,7 @@ import authRoutes from './auth.js';
 import publicRoutes from './public.js';
 import cartRoutes from './cart.js';
 import meRoutes from './me.js';
+import reviewRoutes from './reviews.js';
 import adminUsers from './admin/users.js';
 import adminCategories from './admin/categories.js';
 import adminProducts from './admin/products.js';
@@ -12,6 +13,7 @@ import adminSales from './admin/sales.js';
 import adminPurchases from './admin/purchases.js';
 import adminReports from './admin/reports.js';
 import adminMisc from './admin/misc.js';
+import adminReviews from './admin/reviews.js';
 
 const api = Router();
 
@@ -19,6 +21,7 @@ const api = Router();
 api.use('/auth', authRoutes);
 api.use('/cart', cartRoutes);
 api.use('/me', meRoutes);
+api.use('/reviews', reviewRoutes);
 api.use('/', publicRoutes);
 
 // Admin dashboard (admin token required)
@@ -31,6 +34,7 @@ admin.use('/order-requests', adminOrders);
 admin.use('/sales', adminSales);
 admin.use('/purchases', adminPurchases);
 admin.use('/reports', adminReports);
+admin.use('/reviews', adminReviews);
 admin.use('/', adminMisc);
 api.use('/admin', admin);
 

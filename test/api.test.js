@@ -510,3 +510,67 @@ test('products can come from a purchase batch (شروة)', async () => {
   assert.equal(dup.data.product.purchase_item_id, hoodieLine.id);
   assert.equal(dup.data.product.batch_quantity, null);
 });
+
+test('customer reviews: submit, moderate, show publicly', async () => {
+  // Validation
+  const bad = await call('POST', '/api/v1/reviews', { body: { customer_name: 'x', rating: 7, comment: '' } });
+  assert.equal(bad.status, 400);
+  assert.ok(bad.data.error.details.rating);
+  assert.ok(bad.data.error.details.comment);
+
+  // A visitor writes a review (with a real order number) → pending, not public yet
+  const order = await call('GET', '/api/v1/admin/order-requests', { token: adminToken });
+  const orderNumber = order.data.data[0].number;
+  const r1 = await call('POST', '/api/v1/reviews', { body: { customer_name: 'سامي', rating: 5, comment: 'القماش ممتاز والتوصيل سريع', city: 'حمص', order_number: orderNumber } });
+  assert.equal(r1.status, 201);
+  assert.equal(r1.data.review.status, 'pending');
+  assert.equal(r1.data.review.verified_order, true);
+  const r2 = await call('POST', '/api/v1/reviews', { body: { customer_name: 'لين', rating: 3, comment: 'حلو بس المقاس كبير شوي', order_number: 999999 } });
+  assert.equal(r2.data.review.verified_order, false);
+
+  // A logged-in customer can skip the name
+  const login = await call('POST', '/api/v1/auth/register', { body: { name: 'زبون', email: 'reviewer@saad.test', password: 'customer-123' } });
+  const r3 = await call('POST', '/api/v1/reviews', { token: login.data.access_token, body: { rating: 4, comment: 'بنصح فيه' } });
+  assert.equal(r3.status, 201);
+  assert.equal(r3.data.review.customer_name, 'زبون');
+
+  let pub = await call('GET', '/api/v1/reviews');
+  assert.equal(pub.data.data.length, 0);
+  assert.equal(pub.data.summary.count, 0);
+
+  // Admin sees all three as pending, and the dashboard counts them
+  const list = await call('GET', '/api/v1/admin/reviews?status=pending', { token: adminToken });
+  assert.equal(list.data.counts.pending, 3);
+  assert.equal(list.data.data.length, 3);
+  const dash = await call('GET', '/api/v1/admin/reports/dashboard', { token: adminToken });
+  assert.equal(dash.data.counts.pending_reviews, 3);
+
+  // Approve two, feature one with a reply, hide the third
+  const a1 = await call('PATCH', `/api/v1/admin/reviews/${r1.data.review.id}`, { token: adminToken, body: { status: 'approved' } });
+  assert.ok(a1.data.review.approved_at);
+  await call('PATCH', `/api/v1/admin/reviews/${r3.data.review.id}`, { token: adminToken, body: { status: 'approved', is_featured: true, admin_reply: 'تسلم! 🤍' } });
+  await call('PATCH', `/api/v1/admin/reviews/${r2.data.review.id}`, { token: adminToken, body: { status: 'hidden' } });
+
+  pub = await call('GET', '/api/v1/reviews');
+  assert.equal(pub.data.data.length, 2);
+  assert.equal(pub.data.data[0].id, r3.data.review.id, 'featured first');
+  assert.equal(pub.data.data[0].admin_reply, 'تسلم! 🤍');
+  assert.equal(pub.data.summary.count, 2);
+  assert.equal(pub.data.summary.average, 4.5);
+  assert.equal(pub.data.summary.distribution[5], 1);
+  assert.equal(pub.data.data[0].user_id, undefined, 'no private fields in public data');
+  assert.equal(pub.data.data[0].status, undefined);
+
+  const five = await call('GET', '/api/v1/reviews?rating=5');
+  assert.equal(five.data.data.length, 1);
+
+  // Delete
+  const del = await call('DELETE', `/api/v1/admin/reviews/${r2.data.review.id}`, { token: adminToken });
+  assert.equal(del.status, 200);
+  const after = await call('GET', '/api/v1/admin/reviews', { token: adminToken });
+  assert.equal(after.data.meta.total, 2);
+
+  // Customers cannot moderate
+  const forbidden = await call('PATCH', `/api/v1/admin/reviews/${r1.data.review.id}`, { token: login.data.access_token, body: { status: 'hidden' } });
+  assert.equal(forbidden.status, 403);
+});
