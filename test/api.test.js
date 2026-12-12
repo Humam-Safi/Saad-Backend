@@ -757,3 +757,65 @@ test('returns: back to stock or set aside as damaged, with refunds and net profi
   assert.equal(sales.data.data[0].return_status, 'partial');
   assert.equal(sales.data.totals.refunds, 560);
 });
+
+test('batch report: capital, sold pieces, pieces to break even, profit after capital', async () => {
+  const cat = await call('POST', '/api/v1/admin/categories', { token: adminToken, body: { name_ar: 'فئة تقرير الشروات' } });
+  const catId = cat.data.category.id;
+  const buy = await call('POST', '/api/v1/admin/purchases', { token: adminToken, body: { supplier: 'ورشة التقرير', items: [{ category_id: catId, quantity: 10, unit_cost: 100 }] } });
+  const line = buy.data.purchase.items[0];
+  const mk = (name_ar, price, stock) =>
+    call('POST', '/api/v1/admin/products', { token: adminToken, body: { category_id: catId, name_ar, price, purchase_item_id: line.id, batch_quantity: 5, sizes: [{ size: 'M', stock }] } });
+  const a = (await mk('تقرير أسود', 300, 4)).data.product;
+  const b = (await mk('تقرير بيج', 250, 5)).data.product;
+  const report = async () => (await call('GET', `/api/v1/admin/reports/batches?category_id=${catId}`, { token: adminToken })).data;
+
+  let r = await report();
+  let x = r.data[0];
+  assert.equal(r.data.length, 1);
+  assert.equal(x.capital, 1000);
+  assert.equal(x.sold_units, 0);
+  assert.equal(x.to_recover, 1000);
+  assert.equal(x.pieces_to_break_even, Math.ceil(1000 / ((4 * 300 + 5 * 250) / 9)));
+  assert.equal(x.products.length, 2);
+
+  // Sale with a discount: 2 × 300 + 1 × 250 − 50 = 800 actually paid
+  const sale = await call('POST', '/api/v1/admin/sales', { token: adminToken, body: { discount_amount: 50, items: [{ product_id: a.id, size: 'M', quantity: 2 }, { product_id: b.id, size: 'M', quantity: 1 }] } });
+  x = (await report()).data[0];
+  assert.equal(x.sold_units, 3);
+  assert.equal(x.revenue, 800);
+  assert.equal(x.to_recover, 200);
+  assert.equal(x.recovered_percent, 80);
+  assert.equal(x.pieces_to_break_even, 1, 'one more piece at ~267 covers the last 200');
+  assert.equal(x.break_even_reached, false);
+  assert.equal(x.cash_position, -200);
+
+  // A returned piece takes its refund back off (300 × 800/850 = 282.35)
+  const lineA = sale.data.sale.items.find((i) => i.product_id === a.id);
+  await call('POST', `/api/v1/admin/sales/${sale.data.sale.id}/returns`, { token: adminToken, body: { items: [{ sale_item_id: lineA.id, quantity: 1, condition: 'restock' }] } });
+  x = (await report()).data[0];
+  assert.equal(x.sold_units, 2);
+  assert.equal(x.returned_units, 1);
+  assert.equal(x.revenue, 517.65);
+  assert.equal(x.pieces_to_break_even, 2);
+  assert.equal(x.products.find((p) => p.id === a.id).sold, 1);
+
+  // Sell 4 more beige pieces → capital is back, the rest is profit
+  await call('POST', '/api/v1/admin/sales', { token: adminToken, body: { items: [{ product_id: b.id, size: 'M', quantity: 4 }] } });
+  r = await report();
+  x = r.data[0];
+  assert.equal(x.sold_units, 6);
+  assert.equal(x.revenue, 1517.65);
+  assert.equal(x.break_even_reached, true);
+  assert.equal(x.pieces_to_break_even, 0);
+  assert.equal(x.profit_after_capital, 517.65);
+  assert.equal(x.profit_pieces, 2);
+  assert.equal(x.gross_profit, 917.65, 'money in − cost of the 6 pieces sold');
+  assert.equal(x.stock_units, 3);
+  assert.equal(x.projected_profit, 517.65 + 3 * 300);
+  assert.equal(r.totals.recovered_batches, 1);
+
+  const open = await call('GET', `/api/v1/admin/reports/batches?category_id=${catId}&status=open`, { token: adminToken });
+  assert.equal(open.data.data.length, 0);
+  const bySupplier = await call('GET', '/api/v1/admin/reports/batches?search=ورشة التقرير', { token: adminToken });
+  assert.equal(bySupplier.data.data.length, 1);
+});

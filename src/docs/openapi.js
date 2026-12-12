@@ -181,6 +181,14 @@ export const openapi = {
         parameters: [...range, p('group_by', 'query', { type: 'string', enum: ['day', 'month'] })],
       }),
     },
+    '/admin/reports/batches': {
+      get: op('Admin · Reports', 'تقرير الشروات: رأس المال، المباع، الباقي لتحقيق رأس المال، والربح', {
+        security: admin,
+        description:
+          'لكل شروة: `capital` = الكمية × سعر القطعة. `revenue` = المصاري اللي رجعت من بيع منتجات الشروة (بعد الخصم والمرتجعات). `pieces_to_break_even` = كم قطعة لازم تنباع لنرجّع رأس المال (بسعر المخزون الحالي). `profit_after_capital` = اللي فوق رأس المال، و`profit_pieces` = تقريباً كم قطعة منها ربح صافي. `gross_profit` = المصاري ناقص تكلفة القطع المباعة. `projected_profit` = الربح إذا انباع كل المخزون بالأسعار الحالية.',
+        parameters: [p('category_id', 'query', { type: 'string', format: 'uuid' }), p('status', 'query', { type: 'string', enum: ['open', 'recovered'] }, 'open = لسا ما رجع رأس مالها'), p('search', 'query', { type: 'string' }, 'المورد، رقم الشراء، الفئة أو المنتج')],
+      }),
+    },
     '/admin/reports/inventory': { get: op('Admin · Dashboard', 'المخزون: عدد القطع، قيمته بالتكلفة وبسعر البيع، النواقص', { security: admin }) },
     '/admin/activity': { get: op('Admin · Dashboard', 'سجل النشاطات', { security: admin, parameters: [...page, p('user_id'), p('action', 'query', { type: 'string' }, 'مثلاً product. أو sale.create'), p('entity_type'), p('entity_id'), ...range] }) },
 

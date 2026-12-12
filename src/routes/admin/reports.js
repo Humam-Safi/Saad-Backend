@@ -4,6 +4,7 @@ import { config } from '../../config.js';
 import { parse, z } from '../../lib/validate.js';
 import { dateStr, rangeToInstants, resolveRange, previousRange, localDateSql, storeToday } from '../../lib/dates.js';
 import { getSettings, toUsd } from '../../services/settings.js';
+import { batchReport } from '../../services/batchReport.js';
 
 const router = Router();
 const r2 = (n) => Math.round(Number(n) * 100) / 100;
@@ -232,6 +233,18 @@ router.get('/summary', async (req, res) => {
       average_unit_cost: Number(c.units) ? r2(Number(c.total) / Number(c.units)) : 0,
     })),
   });
+});
+
+// GET /admin/reports/batches?category_id=&search=&status=open|recovered — per purchase batch (شروة):
+// capital, pieces sold, money back, pieces left to recover the capital, profit
+router.get('/batches', async (req, res) => {
+  const q = parse(
+    z.object({ category_id: z.string().uuid().optional(), search: z.string().trim().max(100).optional(), status: z.enum(['open', 'recovered']).optional() }),
+    req.query,
+  );
+  const report = await batchReport({ categoryId: q.category_id ?? null, search: q.search || null });
+  if (q.status) report.data = report.data.filter((b) => (q.status === 'recovered' ? b.break_even_reached : !b.break_even_reached));
+  res.json(report);
 });
 
 // GET /admin/reports/inventory — stock value and what needs restocking
