@@ -84,6 +84,7 @@ export const openapi = {
     { name: 'Admin · Products' },
     { name: 'Admin · Order requests', description: 'الطلبات الواردة من التطبيق' },
     { name: 'Admin · Sales', description: 'المبيعات (بتنسجل يدوياً)' },
+    { name: 'Admin · Returns', description: 'المرتجعات والمعطوب: المرتجع بيرجع للمخزن، والمعطوب بينحط على جنب' },
     { name: 'Admin · Purchases', description: 'شراء البضاعة حسب الفئة (مصاريف، ما بيغيّر مخزون المنتجات)' },
     { name: 'Admin · Reviews', description: 'مراجعة آراء العملاء: اعتماد، إخفاء، تثبيت، رد' },
     { name: 'Admin · Settings' },
@@ -250,7 +251,54 @@ export const openapi = {
       }),
     },
     '/admin/sales/{id}': { get: op('Admin · Sales', 'تفاصيل بيعة', { security: admin, parameters: [idPath] }) },
-    '/admin/sales/{id}/void': { post: op('Admin · Sales', 'إلغاء بيعة (بترجع القطع للمخزون)', { security: admin, parameters: [idPath] }) },
+    '/admin/sales/{id}/void': { post: op('Admin · Sales', 'إلغاء بيعة (بترجع القطع للمخزون). ممنوع إذا عليها مرتجعات', { security: admin, parameters: [idPath] }) },
+    '/admin/sales/{id}/returns': {
+      post: op('Admin · Returns', 'تسجيل مرتجع على بيعة', {
+        security: admin,
+        parameters: [idPath],
+        description:
+          'كل قطعة إما `restock` (بترجع للمخزن) أو `damaged` (بتنحط بقائمة المعطوب وما بترجع للمخزن). `refund_amount` اختياري: الافتراضي هو السعر المدفوع للقطع بعد توزيع خصم البيعة، وما بيصير أكتر من الباقي من البيعة. بالتقارير: المبلغ المرجّع بينطرح من الإيراد، والربح بينقص المبلغ المرجّع وبيرجعله تكلفة القطع اللي رجعت للمخزن.',
+        requestBody: json({
+          type: 'object',
+          required: ['items'],
+          properties: {
+            items: { type: 'array', items: { type: 'object', required: ['sale_item_id', 'quantity', 'condition'], properties: { sale_item_id: { type: 'string', format: 'uuid' }, quantity: { type: 'integer', example: 1 }, condition: { type: 'string', enum: ['restock', 'damaged'] } } } },
+            refund_amount: { type: 'number', example: 175000 },
+            reason: { type: 'string', example: 'المقاس ما ناسب' },
+            notes: { type: 'string' },
+            returned_at: { type: 'string', format: 'date-time' },
+          },
+        }),
+        responses: created(),
+      }),
+    },
+    '/admin/returns': {
+      get: op('Admin · Returns', 'كل المرتجعات مع المجاميع', {
+        security: admin,
+        parameters: [...page, p('from', 'query', { type: 'string', format: 'date' }), p('to', 'query', { type: 'string', format: 'date' }), p('status', 'query', { type: 'string', enum: ['completed', 'void'] }), p('condition', 'query', { type: 'string', enum: ['restock', 'damaged'] }), p('search', 'query', { type: 'string' }, 'رقم المرتجع أو البيعة، اسم الزبون أو المنتج')],
+      }),
+    },
+    '/admin/returns/{id}': { get: op('Admin · Returns', 'تفاصيل مرتجع', { security: admin, parameters: [idPath] }) },
+    '/admin/returns/{id}/void': { post: op('Admin · Returns', 'إلغاء مرتجع (القطع بتطلع من المخزن من جديد والمعطوب بينشال)', { security: admin, parameters: [idPath] }) },
+    '/admin/damaged': {
+      get: op('Admin · Returns', 'قائمة المعطوب + ملخص لكل حالة', {
+        security: admin,
+        parameters: [...page, p('status', 'query', { type: 'string', enum: ['pending', 'repaired', 'disposed'] }, 'pending = على جنب، repaired = تصلّح ورجع للمخزن، disposed = تالف'), p('source', 'query', { type: 'string', enum: ['return', 'stock'] }), p('search', 'query', { type: 'string' })],
+      }),
+      post: op('Admin · Returns', 'تسجيل قطع معطوبة من المخزن (بتنقص من المخزون)', {
+        security: admin,
+        requestBody: json({ type: 'object', required: ['product_id', 'size', 'quantity'], properties: { product_id: { type: 'string', format: 'uuid' }, size: { type: 'string', example: 'L' }, quantity: { type: 'integer', example: 1 }, reason: { type: 'string', example: 'خيط مفلوت' } } }),
+        responses: created(),
+      }),
+    },
+    '/admin/damaged/{id}': {
+      patch: op('Admin · Returns', 'شو صار بالقطع المعطوبة', {
+        security: admin,
+        parameters: [idPath],
+        description: '`repaired` بيرجّعها للمخزن (نهائي). `disposed` = تالف. فيك ترجّع `disposed` لـ `pending`.',
+        requestBody: json({ type: 'object', required: ['status'], properties: { status: { type: 'string', enum: ['pending', 'repaired', 'disposed'] }, notes: { type: 'string' } } }),
+      }),
+    },
 
     // ---------- Admin: purchases ----------
     '/admin/purchases': {

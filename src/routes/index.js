@@ -14,6 +14,7 @@ import adminPurchases from './admin/purchases.js';
 import adminReports from './admin/reports.js';
 import adminMisc from './admin/misc.js';
 import adminReviews from './admin/reviews.js';
+import { returnsRouter as adminReturns, damagedRouter as adminDamaged } from './admin/returns.js';
 
 const api = Router();
 
@@ -35,6 +36,8 @@ admin.use('/sales', adminSales);
 admin.use('/purchases', adminPurchases);
 admin.use('/reports', adminReports);
 admin.use('/reviews', adminReviews);
+admin.use('/returns', adminReturns);
+admin.use('/damaged', adminDamaged);
 admin.use('/', adminMisc);
 api.use('/admin', admin);
 

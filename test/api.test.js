@@ -631,3 +631,129 @@ test('colors: products from the same batch are offered as colors of each other',
   assert.equal(cleared.data.product.color_hex, null);
   assert.equal(cleared.data.product.color_name, null);
 });
+
+test('returns: back to stock or set aside as damaged, with refunds and net profit', async () => {
+  const summary = async () => (await call('GET', '/api/v1/admin/reports/summary', { token: adminToken })).data;
+  const stockOf = async (id) => {
+    const p = await call('GET', `/api/v1/admin/products/${id}`, { token: adminToken });
+    return Object.fromEntries(p.data.product.sizes.map((s) => [s.size, s.stock]));
+  };
+  const prod = await call('POST', '/api/v1/admin/products', {
+    token: adminToken,
+    body: { category_id: ctx.catId, name_ar: 'هودي للمرتجع', price: 300, cost_price: 100, sizes: [{ size: 'M', stock: 10 }, { size: 'L', stock: 5 }] },
+  });
+  const pid = prod.data.product.id;
+  const sale = await call('POST', '/api/v1/admin/sales', {
+    token: adminToken,
+    body: { customer_name: 'زبون المرتجع', discount_amount: 100, items: [{ product_id: pid, size: 'M', quantity: 3 }, { product_id: pid, size: 'L', quantity: 2 }] },
+  });
+  assert.equal(sale.status, 201);
+  const saleId = sale.data.sale.id;
+  assert.equal(sale.data.sale.total_revenue, 1400);
+  const lineM = sale.data.sale.items.find((i) => i.size === 'M');
+  const lineL = sale.data.sale.items.find((i) => i.size === 'L');
+  const before = await summary();
+
+  // Too many pieces
+  const tooMany = await call('POST', `/api/v1/admin/sales/${saleId}/returns`, { token: adminToken, body: { items: [{ sale_item_id: lineM.id, quantity: 4, condition: 'restock' }] } });
+  assert.equal(tooMany.status, 400);
+  assert.equal(tooMany.data.error.code, 'RETURN_QUANTITY_EXCEEDED');
+
+  // 1 M back to stock + 1 L damaged. Refund defaults to the price paid after the sale discount: 600 × 1400/1500 = 560
+  const ret = await call('POST', `/api/v1/admin/sales/${saleId}/returns`, {
+    token: adminToken,
+    body: { reason: 'المقاس ما ناسب', items: [{ sale_item_id: lineM.id, quantity: 1, condition: 'restock' }, { sale_item_id: lineL.id, quantity: 1, condition: 'damaged' }] },
+  });
+  assert.equal(ret.status, 201);
+  assert.equal(ret.data.return.refund_amount, 560);
+  assert.equal(ret.data.return.restocked_cost, 100);
+  assert.equal(ret.data.return.profit_impact, -460);
+  assert.deepEqual(await stockOf(pid), { M: 8, L: 3 }, 'restocked M, damaged L stays out');
+
+  const s1 = ret.data.sale;
+  assert.equal(s1.returned_count, 2);
+  assert.equal(s1.refunded_amount, 560);
+  assert.equal(s1.net_revenue, 840);
+  assert.equal(s1.return_status, 'partial');
+  assert.equal(s1.items.find((i) => i.size === 'M').returnable_quantity, 2);
+  assert.equal(s1.returns.length, 1);
+
+  // A sale with returns can't be voided directly
+  const voidSale = await call('POST', `/api/v1/admin/sales/${saleId}/void`, { token: adminToken });
+  assert.equal(voidSale.status, 409);
+  assert.equal(voidSale.data.error.code, 'HAS_RETURNS');
+
+  // Reports: refunds come off revenue; profit loses the refund but gets back the restocked piece's cost
+  let after = await summary();
+  assert.equal(after.returns.refunds - before.returns.refunds, 560);
+  assert.equal(Math.round(before.net.revenue - after.net.revenue), 560);
+  assert.equal(Math.round(before.net.profit - after.net.profit), 460);
+  assert.equal(after.returns.damaged_items - before.returns.damaged_items, 1);
+
+  // The damaged L is in the damaged list, set aside
+  let dmg = await call('GET', '/api/v1/admin/damaged?status=pending', { token: adminToken });
+  const fromReturn = dmg.data.data.find((d) => d.product_id === pid && d.source === 'return');
+  assert.ok(fromReturn);
+  assert.equal(fromReturn.size, 'L');
+  assert.equal(fromReturn.sale_number, sale.data.sale.number);
+  assert.equal(fromReturn.reason, 'المقاس ما ناسب');
+
+  // Damaged straight from stock: 2 M (loss at cost)
+  const over = await call('POST', '/api/v1/admin/damaged', { token: adminToken, body: { product_id: pid, size: 'M', quantity: 99 } });
+  assert.equal(over.status, 409);
+  const fromStock = await call('POST', '/api/v1/admin/damaged', { token: adminToken, body: { product_id: pid, size: 'M', quantity: 2, reason: 'خيط مفلوت' } });
+  assert.equal(fromStock.status, 201);
+  assert.equal(fromStock.data.damaged.total_cost, 200);
+  assert.deepEqual(await stockOf(pid), { M: 6, L: 3 });
+  const afterStockDamage = await summary();
+  assert.equal(Math.round(after.net.profit - afterStockDamage.net.profit), 200);
+
+  // Repair the returned L → back into stock, its cost is recovered
+  const repaired = await call('PATCH', `/api/v1/admin/damaged/${fromReturn.id}`, { token: adminToken, body: { status: 'repaired', notes: 'تخيّط' } });
+  assert.equal(repaired.data.damaged.status, 'repaired');
+  assert.deepEqual(await stockOf(pid), { M: 6, L: 4 });
+  after = await summary();
+  assert.equal(Math.round(after.net.profit - afterStockDamage.net.profit), 100);
+  const again = await call('PATCH', `/api/v1/admin/damaged/${fromReturn.id}`, { token: adminToken, body: { status: 'disposed' } });
+  assert.equal(again.status, 409, 'repaired pieces are final');
+
+  // Dispose the stock damage, then undo
+  const disposed = await call('PATCH', `/api/v1/admin/damaged/${fromStock.data.damaged.id}`, { token: adminToken, body: { status: 'disposed' } });
+  assert.equal(disposed.data.damaged.status, 'disposed');
+  const undo = await call('PATCH', `/api/v1/admin/damaged/${fromStock.data.damaged.id}`, { token: adminToken, body: { status: 'pending' } });
+  assert.equal(undo.data.damaged.status, 'pending');
+  dmg = await call('GET', '/api/v1/admin/damaged', { token: adminToken });
+  assert.ok(dmg.data.summary.pending.units >= 2);
+
+  // Voiding the first return is blocked: one of its damaged pieces was already repaired
+  const blocked = await call('POST', `/api/v1/admin/returns/${ret.data.return.id}/void`, { token: adminToken });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.data.error.code, 'DAMAGED_RESOLVED');
+
+  // Refund can't exceed what's left of the sale (1400 − 560 = 840)
+  const bigRefund = await call('POST', `/api/v1/admin/sales/${saleId}/returns`, { token: adminToken, body: { refund_amount: 900, items: [{ sale_item_id: lineM.id, quantity: 1, condition: 'restock' }] } });
+  assert.equal(bigRefund.status, 400);
+
+  // A second return with a custom refund, then void it → stock and refund go back
+  const ret2 = await call('POST', `/api/v1/admin/sales/${saleId}/returns`, { token: adminToken, body: { refund_amount: 200, items: [{ sale_item_id: lineM.id, quantity: 2, condition: 'restock' }] } });
+  assert.equal(ret2.data.return.refund_amount, 200);
+  assert.deepEqual(await stockOf(pid), { M: 8, L: 4 });
+  const list = await call('GET', `/api/v1/admin/returns?search=${sale.data.sale.number}`, { token: adminToken });
+  assert.equal(list.data.data.length, 2);
+  assert.equal(list.data.totals.refunds, 760);
+  const voided = await call('POST', `/api/v1/admin/returns/${ret2.data.return.id}/void`, { token: adminToken });
+  assert.equal(voided.data.return.status, 'void');
+  assert.deepEqual(await stockOf(pid), { M: 6, L: 4 });
+  const saleNow = await call('GET', `/api/v1/admin/sales/${saleId}`, { token: adminToken });
+  assert.equal(saleNow.data.sale.refunded_amount, 560);
+  assert.equal(saleNow.data.sale.items.find((i) => i.size === 'M').returnable_quantity, 2);
+
+  // Dashboard counter of pieces set aside
+  const dash = await call('GET', '/api/v1/admin/reports/dashboard', { token: adminToken });
+  assert.ok(dash.data.counts.damaged_pending >= 2);
+  // Sales list shows the refund on the row and in totals
+  const sales = await call('GET', `/api/v1/admin/sales?search=${sale.data.sale.number}`, { token: adminToken });
+  assert.equal(sales.data.data[0].refunded_amount, 560);
+  assert.equal(sales.data.data[0].return_status, 'partial');
+  assert.equal(sales.data.totals.refunds, 560);
+});

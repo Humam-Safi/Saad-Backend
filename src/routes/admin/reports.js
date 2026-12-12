@@ -12,7 +12,7 @@ const change = (now, before) => (Number(before) ? Math.round(((Number(now) - Num
 
 async function totalsFor(range) {
   const { start, end } = rangeToInstants(range.from, range.to);
-  const [s, p] = await Promise.all([
+  const [s, p, ret, dmg] = await Promise.all([
     db.one(
       `SELECT COUNT(*) AS count,
               COALESCE(SUM(total_revenue), 0) AS revenue, COALESCE(SUM(total_cost), 0) AS cost, COALESCE(SUM(profit), 0) AS profit,
@@ -29,7 +29,31 @@ async function totalsFor(range) {
        FROM purchases WHERE status = 'completed' AND purchased_at >= $1 AND purchased_at < $2`,
       [start, end],
     ),
+    // Returns made in this period (by the day the customer brought them back)
+    db.one(
+      `SELECT COUNT(*) AS count, COALESCE(SUM(refund_amount), 0) AS refunds, COALESCE(SUM(restocked_cost), 0) AS restocked_cost,
+              COALESCE((SELECT SUM(ri.quantity) FILTER (WHERE ri.condition = 'restock') FROM sale_return_items ri JOIN sale_returns r2 ON r2.id = ri.return_id
+                        WHERE r2.status = 'completed' AND r2.returned_at >= $1 AND r2.returned_at < $2), 0) AS restocked_items,
+              COALESCE((SELECT SUM(ri.quantity) FILTER (WHERE ri.condition = 'damaged') FROM sale_return_items ri JOIN sale_returns r2 ON r2.id = ri.return_id
+                        WHERE r2.status = 'completed' AND r2.returned_at >= $1 AND r2.returned_at < $2), 0) AS damaged_items
+       FROM sale_returns WHERE status = 'completed' AND returned_at >= $1 AND returned_at < $2`,
+      [start, end],
+    ),
+    // Damaged: pieces taken out of stock as damaged (a loss at cost), and damaged pieces repaired back into stock (recovered)
+    db.one(
+      `SELECT COALESCE(SUM(quantity) FILTER (WHERE source = 'stock' AND created_at >= $1 AND created_at < $2), 0) AS stock_items,
+              COALESCE(SUM(quantity * unit_cost) FILTER (WHERE source = 'stock' AND created_at >= $1 AND created_at < $2), 0) AS stock_loss,
+              COALESCE(SUM(quantity) FILTER (WHERE status = 'repaired' AND resolved_at >= $1 AND resolved_at < $2), 0) AS repaired_items,
+              COALESCE(SUM(quantity * unit_cost) FILTER (WHERE status = 'repaired' AND resolved_at >= $1 AND resolved_at < $2), 0) AS repaired_value
+       FROM damaged_items`,
+      [start, end],
+    ),
   ]);
+  const refunds = Number(ret.refunds);
+  const netRevenue = Number(s.revenue) - refunds;
+  // Net profit = sales profit − refunds + cost of returned goods that came back into stock
+  //              − damaged goods taken out of stock + damaged goods repaired back into stock
+  const netProfit = Number(s.profit) - refunds + Number(ret.restocked_cost) - Number(dmg.stock_loss) + Number(dmg.repaired_value);
   return {
     sales: {
       count: Number(s.count),
@@ -42,7 +66,26 @@ async function totalsFor(range) {
       average_sale: Number(s.count) ? r2(Number(s.revenue) / Number(s.count)) : 0,
     },
     purchases: { count: Number(p.count), items: Number(p.items), total: r2(p.total) },
-    net_cash: r2(Number(s.revenue) - Number(p.total)),
+    returns: {
+      count: Number(ret.count),
+      refunds: r2(refunds),
+      restocked_items: Number(ret.restocked_items),
+      damaged_items: Number(ret.damaged_items),
+      restocked_cost: r2(ret.restocked_cost),
+    },
+    damaged: {
+      from_stock_items: Number(dmg.stock_items),
+      from_stock_loss: r2(dmg.stock_loss),
+      repaired_items: Number(dmg.repaired_items),
+      repaired_value: r2(dmg.repaired_value),
+    },
+    // After returns and damaged goods — the real figures
+    net: {
+      revenue: r2(netRevenue),
+      profit: r2(netProfit),
+      margin_percent: pct(netProfit, netRevenue),
+    },
+    net_cash: r2(netRevenue - Number(p.total)),
   };
 }
 
@@ -63,7 +106,7 @@ router.get('/summary', async (req, res) => {
   const groupBy = q.group_by || (days > 62 ? 'month' : 'day');
   const bucket = (col) => (groupBy === 'month' ? `to_char(${localDateSql(col)}, 'YYYY-MM')` : `to_char(${localDateSql(col)}, 'YYYY-MM-DD')`);
 
-  const [current, previous, salesSeries, purchaseSeries, byChannel, topProducts, byCategory, purchasesByCategory] = await Promise.all([
+  const [current, previous, salesSeries, purchaseSeries, byChannel, topProducts, byCategory, purchasesByCategory, returnSeries, damagedSeries] = await Promise.all([
     totalsFor(range),
     totalsFor(prev),
     db.many(
@@ -108,6 +151,21 @@ router.get('/summary', async (req, res) => {
        GROUP BY pi.category_id, 2 ORDER BY total DESC`,
       [start, end],
     ),
+    db.many(
+      `SELECT ${bucket('returned_at')} AS period, SUM(refund_amount) AS refunds, SUM(restocked_cost) AS restocked
+       FROM sale_returns WHERE status = 'completed' AND returned_at >= $1 AND returned_at < $2 GROUP BY 1`,
+      [start, end],
+    ),
+    db.many(
+      `SELECT period, SUM(loss) AS loss, SUM(recovered) AS recovered FROM (
+         SELECT ${bucket('created_at')} AS period, quantity * unit_cost AS loss, 0 AS recovered FROM damaged_items
+         WHERE source = 'stock' AND created_at >= $1 AND created_at < $2
+         UNION ALL
+         SELECT ${bucket('resolved_at')}, 0, quantity * unit_cost FROM damaged_items
+         WHERE status = 'repaired' AND resolved_at >= $1 AND resolved_at < $2
+       ) x GROUP BY period`,
+      [start, end],
+    ),
   ]);
 
   // Merge sales + purchases into one continuous series (empty periods filled with zeros, handy for charts).
@@ -121,8 +179,13 @@ router.get('/summary', async (req, res) => {
   }
   const sMap = new Map(salesSeries.map((r) => [r.period, r]));
   const pMap = new Map(purchaseSeries.map((r) => [r.period, r]));
+  const rMap = new Map(returnSeries.map((r) => [r.period, r]));
+  const dMap = new Map(damagedSeries.map((r) => [r.period, r]));
   const series = periods.map((period) => {
     const s = sMap.get(period);
+    const r = rMap.get(period);
+    const d = dMap.get(period);
+    const refunds = Number(r?.refunds || 0);
     return {
       period,
       sales: Number(s?.sales || 0),
@@ -130,6 +193,9 @@ router.get('/summary', async (req, res) => {
       cost_of_goods: r2(s?.cost || 0),
       profit: r2(s?.profit || 0),
       purchases: r2(pMap.get(period)?.purchases || 0),
+      refunds: r2(refunds),
+      net_revenue: r2(Number(s?.revenue || 0) - refunds),
+      net_profit: r2(Number(s?.profit || 0) - refunds + Number(r?.restocked || 0) - Number(d?.loss || 0) + Number(d?.recovered || 0)),
     };
   });
 
@@ -140,16 +206,16 @@ router.get('/summary', async (req, res) => {
     usd_rate,
     ...current,
     usd: usd_rate
-      ? { revenue: toUsd(current.sales.revenue, usd_rate), profit: toUsd(current.sales.profit, usd_rate), purchases: toUsd(current.purchases.total, usd_rate) }
+      ? { revenue: toUsd(current.net.revenue, usd_rate), profit: toUsd(current.net.profit, usd_rate), purchases: toUsd(current.purchases.total, usd_rate) }
       : null,
     previous_period: {
       ...prev,
-      revenue: previous.sales.revenue,
-      profit: previous.sales.profit,
+      revenue: previous.net.revenue,
+      profit: previous.net.profit,
       purchases: previous.purchases.total,
       change_percent: {
-        revenue: change(current.sales.revenue, previous.sales.revenue),
-        profit: change(current.sales.profit, previous.sales.profit),
+        revenue: change(current.net.revenue, previous.net.revenue),
+        profit: change(current.net.profit, previous.net.profit),
         purchases: change(current.purchases.total, previous.purchases.total),
         sales_count: change(current.sales.count, previous.sales.count),
       },
@@ -220,6 +286,7 @@ router.get('/dashboard', async (req, res) => {
               (SELECT COUNT(*) FROM products WHERE status = 'draft') AS draft_products,
               (SELECT COUNT(*) FROM users WHERE role = 'customer') AS customers,
               (SELECT COUNT(*) FROM reviews WHERE status = 'pending') AS pending_reviews,
+              (SELECT COALESCE(SUM(quantity), 0) FROM damaged_items WHERE status = 'pending') AS damaged_pending,
               (SELECT COUNT(*) FROM product_sizes ps JOIN products p ON p.id = ps.product_id WHERE p.status = 'active' AND ps.stock <= $1) AS low_stock_sizes`,
       [config.lowStockThreshold],
     ),

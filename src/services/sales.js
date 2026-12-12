@@ -1,5 +1,6 @@
 import { db } from '../db/index.js';
 import { conflict, badRequest, notFound } from '../lib/errors.js';
+import { returnsForSale } from './returns.js';
 
 const r2 = (n) => Math.round(n * 100) / 100;
 
@@ -67,6 +68,8 @@ export async function createSale(data, userId) {
 /** Cancels a sale: puts the items back in stock and removes it from reports. */
 export async function voidSale(saleId) {
   return db.tx(async (q) => {
+    const { rows: active } = await q("SELECT COUNT(*) AS n FROM sale_returns WHERE sale_id = $1 AND status = 'completed'", [saleId]);
+    if (Number(active[0].n)) throw conflict('على هالبيعة مرتجعات، ألغِ المرتجعات أول بعدين ألغِ البيعة', 'HAS_RETURNS');
     const { rows } = await q("UPDATE sales SET status = 'void', voided_at = now() WHERE id = $1 AND status = 'completed' RETURNING *", [saleId]);
     if (!rows.length) throw conflict('البيعة غير موجودة أو ملغاة مسبقاً', 'ALREADY_VOID');
     const { rows: items } = await q('SELECT product_id, size, quantity FROM sale_items WHERE sale_id = $1 AND product_id IS NOT NULL', [saleId]);
@@ -92,8 +95,18 @@ export async function getSale(id) {
     [id],
   );
   if (!sale) return null;
-  const items = await db.many('SELECT * FROM sale_items WHERE sale_id = $1 ORDER BY product_name, size', [id]);
-  return serializeSale(sale, items);
+  const items = await db.many(
+    `SELECT si.*, COALESCE((SELECT SUM(ri.quantity) FROM sale_return_items ri JOIN sale_returns r ON r.id = ri.return_id
+                            WHERE ri.sale_item_id = si.id AND r.status = 'completed'), 0) AS returned_quantity
+     FROM sale_items si WHERE si.sale_id = $1 ORDER BY product_name, size`,
+    [id],
+  );
+  const returns = await returnsForSale(id);
+  const active = returns.filter((r) => r.status === 'completed');
+  sale.refunded_amount = active.reduce((n, r) => n + r.refund_amount, 0);
+  sale.restocked_cost = active.reduce((n, r) => n + r.restocked_cost, 0);
+  sale.returned_count = active.reduce((n, r) => n + r.items_count, 0);
+  return { ...serializeSale(sale, items), returns };
 }
 
 export function serializeSale(s, items) {
@@ -113,6 +126,12 @@ export function serializeSale(s, items) {
     total_cost: Number(s.total_cost),
     profit: Number(s.profit),
     items_count: items ? items.reduce((n, i) => n + i.quantity, 0) : s.items_count !== undefined ? Number(s.items_count) : undefined,
+    // Returns (المرتجعات) on this sale
+    returned_count: Number(s.returned_count || 0),
+    refunded_amount: r2(Number(s.refunded_amount || 0)),
+    net_revenue: r2(Number(s.total_revenue) - Number(s.refunded_amount || 0)),
+    net_profit: r2(Number(s.profit) - Number(s.refunded_amount || 0) + Number(s.restocked_cost || 0)),
+    return_status: !Number(s.returned_count) ? 'none' : (items ? items.reduce((n, i) => n + i.quantity, 0) : Number(s.items_count)) <= Number(s.returned_count) ? 'full' : 'partial',
     items: items?.map((i) => ({
       id: i.id,
       product_id: i.product_id,
@@ -123,6 +142,8 @@ export function serializeSale(s, items) {
       unit_cost: Number(i.unit_cost),
       line_revenue: r2(Number(i.unit_price) * i.quantity),
       line_profit: r2((Number(i.unit_price) - Number(i.unit_cost)) * i.quantity),
+      returned_quantity: Number(i.returned_quantity || 0),
+      returnable_quantity: i.quantity - Number(i.returned_quantity || 0),
     })),
     sold_at: s.sold_at,
     voided_at: s.voided_at,

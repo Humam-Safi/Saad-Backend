@@ -8,6 +8,7 @@ import { dateStr, rangeToInstants } from '../../lib/dates.js';
 import { clearPublicCache } from '../../lib/cache.js';
 import { logActivity } from '../../lib/activity.js';
 import { createSale, voidSale, getSale, serializeSale } from '../../services/sales.js';
+import { createReturn, getReturn } from '../../services/returns.js';
 
 const router = Router();
 
@@ -65,19 +66,33 @@ router.get('/', async (req, res) => {
     `SELECT COUNT(*) AS n,
             COALESCE(SUM(total_revenue) FILTER (WHERE status = 'completed'), 0) AS revenue,
             COALESCE(SUM(total_cost) FILTER (WHERE status = 'completed'), 0) AS cost,
-            COALESCE(SUM(profit) FILTER (WHERE status = 'completed'), 0) AS profit
+            COALESCE(SUM(profit) FILTER (WHERE status = 'completed'), 0) AS profit,
+            COALESCE(SUM((SELECT SUM(r.refund_amount) FROM sale_returns r WHERE r.sale_id = s.id AND r.status = 'completed')) FILTER (WHERE status = 'completed'), 0) AS refunds,
+            COALESCE(SUM((SELECT SUM(r.restocked_cost) FROM sale_returns r WHERE r.sale_id = s.id AND r.status = 'completed')) FILTER (WHERE status = 'completed'), 0) AS restocked
      FROM sales s WHERE ${w}`,
     values,
   );
   const rows = await db.many(
-    `SELECT s.*, (SELECT COALESCE(SUM(quantity), 0) FROM sale_items si WHERE si.sale_id = s.id) AS items_count
+    `SELECT s.*, (SELECT COALESCE(SUM(quantity), 0) FROM sale_items si WHERE si.sale_id = s.id) AS items_count,
+            (SELECT COALESCE(SUM(ri.quantity), 0) FROM sale_return_items ri JOIN sale_returns r ON r.id = ri.return_id
+             WHERE r.sale_id = s.id AND r.status = 'completed') AS returned_count,
+            (SELECT COALESCE(SUM(refund_amount), 0) FROM sale_returns r WHERE r.sale_id = s.id AND r.status = 'completed') AS refunded_amount,
+            (SELECT COALESCE(SUM(restocked_cost), 0) FROM sale_returns r WHERE r.sale_id = s.id AND r.status = 'completed') AS restocked_cost
      FROM sales s WHERE ${w} ORDER BY s.sold_at DESC LIMIT ${push(q.limit)} OFFSET ${push((q.page - 1) * q.limit)}`,
     values,
   );
   res.json({
     data: rows.map((s) => serializeSale(s)),
     meta: pageMeta(q.page, q.limit, Number(totals.n)),
-    totals: { revenue: Number(totals.revenue), cost: Number(totals.cost), profit: Number(totals.profit) },
+    totals: {
+      revenue: Number(totals.revenue),
+      cost: Number(totals.cost),
+      profit: Number(totals.profit),
+      // After returns: money given back, and the cost of goods that came back into stock
+      refunds: Number(totals.refunds),
+      net_revenue: Number(totals.revenue) - Number(totals.refunds),
+      net_profit: Math.round((Number(totals.profit) - Number(totals.refunds) + Number(totals.restocked)) * 100) / 100,
+    },
   });
 });
 
@@ -100,6 +115,37 @@ router.post('/', async (req, res) => {
   const sale = await getSale(id);
   await logActivity(req, 'sale.create', 'sale', id, { number: sale.number, revenue: sale.total_revenue });
   res.status(201).json({ sale });
+});
+
+// POST /admin/sales/:id/returns — المرتجع: the customer brings pieces back.
+// { items: [{ sale_item_id, quantity, condition: 'restock' | 'damaged' }], refund_amount?, reason?, notes?, returned_at? }
+// restock = back into stock; damaged = set aside in the damaged list (المعطوب).
+router.post('/:id/returns', async (req, res) => {
+  const id = parse(uuid, req.params.id);
+  const data = parse(
+    z.object({
+      items: z
+        .array(
+          z.object({
+            sale_item_id: uuid,
+            quantity: z.coerce.number().int().min(1).max(10000),
+            condition: z.enum(['restock', 'damaged'], { errorMap: () => ({ message: 'اختار: للمخزن أو معطوب' }) }),
+          }),
+        )
+        .min(1, 'اختار قطعة وحدة على الأقل')
+        .max(100),
+      refund_amount: money.optional(),
+      reason: optionalText(500),
+      notes: optionalText(1000),
+      returned_at: z.string().datetime({ offset: true, message: 'تاريخ غير صالح (ISO 8601)' }).optional(),
+    }),
+    req.body,
+  );
+  const returnId = await createReturn(id, data, req.user.id);
+  clearPublicCache();
+  const ret = await getReturn(returnId);
+  await logActivity(req, 'return.create', 'return', returnId, { number: ret.number, sale: ret.sale_number, refund: ret.refund_amount });
+  res.status(201).json({ return: ret, sale: await getSale(id) });
 });
 
 // POST /admin/sales/:id/void — cancel a sale (returns items to stock, removed from reports)
